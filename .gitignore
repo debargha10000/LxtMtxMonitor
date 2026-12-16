@@ -1,0 +1,33 @@
+# Environment & secrets (never commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Active / local configurations (only commit config.example.json)
+config/*.json
+!config/config.example.json
+
+# Reference files containing internal host/path examples
+bat_files/
+
+# Runtime outputs
+logs/
+data/
+reports/
+simulation/
+*.log
+*.html
+
+# Temporary scratch / test artifacts
+test.txt
+downloaded_test.txt
+
+# Python environment & cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/

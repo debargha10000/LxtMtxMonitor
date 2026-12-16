@@ -1,0 +1,222 @@
+{
+  "general": {
+    "environment": "Production",
+    "monitor_interval_minutes": 5,
+    "log_directory": "logs",
+    "log_level": "INFO",
+    "max_log_retention_days": 30,
+    "state_file_path": "data/monitor_state.json"
+  },
+  "sftp_flows": [
+    {
+      "name": "LXT",
+      "enabled": true,
+      "connection": {
+        "host": "sftp.example.com",
+        "port": 22,
+        "username": "sftp_user",
+        "auth_type": "password",
+        "password_env_var": "SFTP_PASSWORD",
+        "ssh_key_path": "",
+        "host_key_policy": "strict",
+        "known_hosts_path": "",
+        "timeout_seconds": 15
+      },
+      "remote_directory": "/exports/lxt/out",
+      "file_rules": {
+        "allowed_extensions": [".zip"],
+        "filename_pattern": "^LrfDataFile_[A-Za-z0-9]+_\\d{6}\\.zip$",
+        "ignore_patterns": []
+      },
+      "thresholds": {
+        "stuck_minutes": 30,
+        "inactivity_minutes": 180,
+        "inactivity_active_days": [
+          "Monday",
+          "Tuesday",
+          "Wednesday",
+          "Thursday",
+          "Friday",
+          "Saturday",
+          "Sunday"
+        ],
+        "inactivity_active_hours": {
+          "enabled": false,
+          "start": "06:00",
+          "end": "22:00"
+        },
+        "expected_schedule": {
+          "enabled": true,
+          "days_of_week": [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday"
+          ],
+          "expected_by_time": "10:00"
+        }
+      }
+    },
+    {
+      "name": "MTX",
+      "enabled": true,
+      "connection": {
+        "host": "sftp.example.com",
+        "port": 22,
+        "username": "sftp_user",
+        "auth_type": "password",
+        "password_env_var": "SFTP_PASSWORD",
+        "ssh_key_path": "",
+        "host_key_policy": "strict",
+        "known_hosts_path": "",
+        "timeout_seconds": 15
+      },
+      "remote_directory": "/exports/lxt/out",
+      "file_rules": {
+        "allowed_extensions": [".zip"],
+        "filename_pattern": "^\\d+_EXP_\\d{8}_V\\d+_[A-Za-z0-9]+\\.zip$",
+        "ignore_patterns": []
+      },
+      "thresholds": {
+        "stuck_minutes": 30,
+        "inactivity_minutes": 180,
+        "inactivity_active_days": [
+          "Monday",
+          "Tuesday",
+          "Wednesday",
+          "Thursday",
+          "Friday",
+          "Saturday",
+          "Sunday"
+        ],
+        "inactivity_active_hours": {
+          "enabled": false,
+          "start": "06:00",
+          "end": "22:00"
+        },
+        "expected_schedule": {
+          "enabled": true,
+          "days_of_week": [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday"
+          ],
+          "expected_by_time": "10:00"
+        }
+      }
+    }
+  ],
+  "network_share": {
+    "enabled": true,
+    "name": "LXT Network Share",
+    "connection": {
+      "mode": "smb",
+      "host": "fileserver.example.com",
+      "share_path": "\\\\fileserver.example.com\\shared\\IN\\LXT",
+      "username_env_var": "NETWORK_USERNAME",
+      "password_env_var": "NETWORK_PASSWORD",
+      "timeout_seconds": 15
+    },
+    "patterns": {
+      "inbound_zip": "^LrfDataFile_[A-Za-z0-9]+_\\d{6}\\.zip$",
+      "extracted_xml": "^LrfDataFile_\\d+_\\d{6}\\.xml$",
+      "date_folder": "^\\d{6}$",
+      "lxt_file": "^[A-Za-z0-9]{7}\\.lxt$",
+      "archive_subfolder": "read",
+      "ignored_root_files": ["done", "thumbs.db"],
+      "ignored_root_extensions": [".bat"]
+    },
+    "thresholds": {
+      "zip_stuck_minutes": 10,
+      "xml_stuck_minutes": 10,
+      "lxt_unprocessed_minutes": 60,
+      "zero_byte_grace_minutes": 2,
+      "zip_inactivity_minutes": 180,
+      "inactivity_active_days": [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday"
+      ],
+      "inactivity_active_hours": {
+        "enabled": false,
+        "start": "06:00",
+        "end": "22:00"
+      },
+      "expected_schedule": {
+        "enabled": true,
+        "days_of_week": [
+          "Monday",
+          "Tuesday",
+          "Wednesday",
+          "Thursday",
+          "Friday"
+        ],
+        "expected_by_time": "10:30"
+      }
+    }
+  },
+  "alerting": {
+    "enabled": true,
+    "smtp": {
+      "host": "smtp.example.com",
+      "port": 587,
+      "security": "starttls",
+      "auth_mode": "login",
+      "username_env_var": "SMTP_USERNAME",
+      "password_env_var": "SMTP_PASSWORD",
+      "from_address": "monitor@example.com",
+      "from_address_env_var": "SMTP_FROM",
+      "envelope_from": "",
+      "timeout_seconds": 30
+    },
+    "subject_prefix": "[LXT/MTX MONITOR]",
+    "cooldown_minutes": 60,
+    "send_recovery_alert": true,
+    "dry_run_mailbox_dir": "",
+    "recipient_groups": {
+      "default": ["ops-team@example.com"],
+      "sftp_team": ["sftp-support@example.com"],
+      "network_team": ["network-support@example.com"],
+      "upstream_team": ["source-system@example.com"]
+    },
+    "routing_rules": {
+      "SFTP_CONNECTION_ERROR": ["sftp_team", "default"],
+      "SFTP_DISALLOWED_FILE": ["sftp_team", "upstream_team"],
+      "SFTP_FILE_STUCK_LXT": ["sftp_team"],
+      "SFTP_FILE_STUCK_MTX": ["sftp_team"],
+      "SFTP_NO_ACTIVITY_LXT": ["upstream_team", "default"],
+      "SFTP_NO_ACTIVITY_MTX": ["upstream_team", "default"],
+      "SHARE_CONNECTION_ERROR": ["network_team", "default"],
+      "SHARE_ZIP_STUCK": ["network_team"],
+      "SHARE_XML_STUCK": ["network_team"],
+      "SHARE_UNEXPECTED_FILE": ["network_team", "upstream_team"],
+      "SHARE_LXT_UNPROCESSED": ["network_team"],
+      "SHARE_CORRUPT_FILE": ["network_team"],
+      "SHARE_NO_ACTIVITY_ZIP": ["sftp_team", "network_team"],
+      "*": ["default"]
+    }
+  },
+  "reporting": {
+    "enabled": true,
+    "save_local": {
+      "enabled": true,
+      "directory": "reports",
+      "formats": ["html", "json"],
+      "retention_days": 30
+    },
+    "send_email": {
+      "enabled": false,
+      "recipients": ["default"],
+      "subject_prefix": "[LXT/MTX REPORT]",
+      "schedule_mode": "every_run",
+      "send_at_time": "18:00"
+    }
+  }
+}
