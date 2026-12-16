@@ -1,15 +1,16 @@
-"""Structured console and daily rotating file logging setup."""
+"""Structured console and daily rotating file logging utilities."""
+
+from __future__ import annotations
 
 import logging
 import sys
 from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from typing import Optional
 
 
 class ConsoleFormatter(logging.Formatter):
-    """Readable console formatter with optional ANSI severity coloring."""
+    """Readable console formatter with optional ANSI severity colors."""
 
     COLORS = {
         logging.DEBUG: "\033[36m",
@@ -21,13 +22,16 @@ class ConsoleFormatter(logging.Formatter):
     RESET = "\033[0m"
 
     def __init__(self, use_color: bool = True) -> None:
+        """Initialize the formatter and enable or disable ANSI colors."""
         super().__init__()
         self.use_color = use_color
 
     def format(self, record: logging.LogRecord) -> str:
+        """Format a log record with timestamp, severity badge, and component name."""
         timestamp = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S")
         component = getattr(record, "component", "Core")
         level = record.levelname
+
         if self.use_color and record.levelno in self.COLORS:
             level_tag = f"{self.COLORS[record.levelno]}[{level:^8}]{self.RESET}"
         else:
@@ -36,16 +40,17 @@ class ConsoleFormatter(logging.Formatter):
 
 
 class PlainFileFormatter(logging.Formatter):
-    """Plain-text log formatter for persistent log files."""
+    """Plain-text log formatter without ANSI escapes for log files."""
 
     def format(self, record: logging.LogRecord) -> str:
+        """Format a log record for durable file output."""
         timestamp = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S")
         component = getattr(record, "component", "Core")
         return f"{timestamp} [{record.levelname:^8}] [{component}] {record.getMessage()}"
 
 
 def cleanup_old_logs(log_dir: Path, max_retention_days: int) -> None:
-    """Remove rotated monitor log files older than max_retention_days."""
+    """Delete rotated monitor log files older than the retention window."""
     if not log_dir.exists() or max_retention_days <= 0:
         return
 
@@ -57,6 +62,7 @@ def cleanup_old_logs(log_dir: Path, max_retention_days: int) -> None:
             if datetime.fromtimestamp(path.stat().st_mtime) < cutoff:
                 path.unlink()
         except OSError:
+            # Skip locked or concurrently rotated log files without aborting startup.
             continue
 
 
@@ -79,6 +85,7 @@ def setup_logger(
     if logger.handlers:
         if not reset_handlers:
             return logger
+        # Close existing file descriptors cleanly before attaching new handlers.
         for handler in list(logger.handlers):
             handler.close()
             logger.removeHandler(handler)
@@ -89,6 +96,7 @@ def setup_logger(
     console_handler.setFormatter(ConsoleFormatter(use_color=use_color))
     logger.addHandler(console_handler)
 
+    # Write DEBUG+ events to disk even when console level is INFO for troubleshooting.
     log_file = log_dir / "monitor.log"
     file_handler = TimedRotatingFileHandler(
         filename=str(log_file),
@@ -105,12 +113,12 @@ def setup_logger(
 
 
 def log_event(
-    logger: Optional[logging.Logger],
+    logger: logging.Logger | None,
     level: str,
     component: str,
     message: str,
 ) -> None:
-    """Emit a component-tagged log record when a logger is configured."""
+    """Emit a component-tagged log record when a logger instance is provided."""
     if logger is None:
         return
     numeric_level = getattr(logging, level.upper(), logging.INFO)

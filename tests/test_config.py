@@ -1,5 +1,8 @@
 """Unit tests for configuration loading, validation, models, and logging."""
 
+from __future__ import annotations
+
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -11,8 +14,6 @@ from unittest.mock import patch
 from src.config import ConfigError, load_config
 from src.logger import log_event, setup_logger
 from src.models import Issue, MonitorReport, Severity, StageMetrics
-from datetime import datetime
-
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,6 +22,7 @@ class TestConfigAndModels(unittest.TestCase):
     """Verify config parsing, regex rules, routing resolution, and error handling."""
 
     def test_example_config_loads_and_patterns_match_samples(self) -> None:
+        """Validate example config loads cleanly and matches LXT/MTX sample names."""
         env_vars = {
             "SFTP_PASSWORD": "dummy_sftp_password",
             "NETWORK_USERNAME": "DOMAIN\\dummy_user",
@@ -35,29 +37,43 @@ class TestConfigAndModels(unittest.TestCase):
         self.assertEqual(cfg.general.environment, "Production")
         self.assertEqual(len(cfg.sftp_flows), 2)
 
-        lxt_flow = next(f for f in cfg.sftp_flows if f.name == "LXT")
-        mtx_flow = next(f for f in cfg.sftp_flows if f.name == "MTX")
+        lxt_flow = next(flow for flow in cfg.sftp_flows if flow.name == "LXT")
+        mtx_flow = next(flow for flow in cfg.sftp_flows if flow.name == "MTX")
 
-        # Valid LXT SFTP samples
+        # Valid LXT SFTP samples must match only the LXT flow pattern.
         self.assertRegex("LrfDataFile_BFS19_010826.zip", lxt_flow.file_rules.filename_pattern)
         self.assertRegex("LrfDataFile_LPL2_051023.zip", lxt_flow.file_rules.filename_pattern)
-        self.assertNotRegex("28301453_EXP_20251130_V0208_IRE.zip", lxt_flow.file_rules.filename_pattern)
+        self.assertNotRegex(
+            "28301453_EXP_20251130_V0208_IRE.zip",
+            lxt_flow.file_rules.filename_pattern,
+        )
 
-        # Valid MTX SFTP samples
-        self.assertRegex("28301453_EXP_20251130_V0208_IRE.zip", mtx_flow.file_rules.filename_pattern)
-        self.assertRegex("18321452_EXP_20251130_V0208_UNK.zip", mtx_flow.file_rules.filename_pattern)
-        self.assertNotRegex("LrfDataFile_BFS19_010826.zip", mtx_flow.file_rules.filename_pattern)
+        # Valid MTX SFTP samples must match only the MTX flow pattern.
+        self.assertRegex(
+            "28301453_EXP_20251130_V0208_IRE.zip",
+            mtx_flow.file_rules.filename_pattern,
+        )
+        self.assertRegex(
+            "18321452_EXP_20251130_V0208_UNK.zip",
+            mtx_flow.file_rules.filename_pattern,
+        )
+        self.assertNotRegex(
+            "LrfDataFile_BFS19_010826.zip",
+            mtx_flow.file_rules.filename_pattern,
+        )
 
-        # Network share LXT stage patterns
+        # Network share LXT stage patterns; malformed space name must NOT match.
         share_patterns = cfg.network_share.patterns
         self.assertRegex("LrfDataFile_BFS19_010826.zip", share_patterns.inbound_zip)
         self.assertRegex("LrfDataFile_18263221_010826.xml", share_patterns.extracted_xml)
-        # Malformed filename with space must NOT match valid extracted_xml pattern
-        self.assertIsNone(re.match(share_patterns.extracted_xml, "LrfDataFile_18263221 _251126.xml"))
+        self.assertIsNone(
+            re.match(share_patterns.extracted_xml, "LrfDataFile_18263221 _251126.xml")
+        )
         self.assertRegex("8263221.lxt", share_patterns.lxt_file)
         self.assertRegex("261125", share_patterns.date_folder)
 
     def test_local_config_loads_with_dotenv(self) -> None:
+        """Verify local test config loads credentials from .env when present."""
         local_cfg_path = PROJECT_ROOT / "config" / "config.local.json"
         if not local_cfg_path.exists():
             self.skipTest("config.local.json not present")
@@ -70,6 +86,7 @@ class TestConfigAndModels(unittest.TestCase):
         self.assertTrue(net_pass)
 
     def test_recipient_routing_and_deduplication(self) -> None:
+        """Verify routing rules expand groups, deduplicate, and fall back to '*'."""
         env_vars = {
             "SFTP_PASSWORD": "p",
             "NETWORK_USERNAME": "u",
@@ -91,6 +108,7 @@ class TestConfigAndModels(unittest.TestCase):
         self.assertEqual(fallback_recipients, ["ops-team@example.com"])
 
     def test_invalid_configs_raise_config_error(self) -> None:
+        """Ensure malformed regexes, unknown groups, and missing secrets fail fast."""
         example_cfg_path = PROJECT_ROOT / "config" / "config.example.json"
         base_data = json.loads(example_cfg_path.read_text(encoding="utf-8"))
 
@@ -105,7 +123,6 @@ class TestConfigAndModels(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
 
-            # 1. Invalid regex
             bad_regex = json.loads(json.dumps(base_data))
             bad_regex["sftp_flows"][0]["file_rules"]["filename_pattern"] = "[unclosed"
             p1 = tmp_path / "bad_regex.json"
@@ -114,16 +131,14 @@ class TestConfigAndModels(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(p1, base_dir=tmp_path, load_env=False)
 
-            # 2. Unknown recipient group in routing rule
             bad_route = json.loads(json.dumps(base_data))
-            bad_route["alerting"]["routing_rules"]["SFTP_DISALLOWED_FILE"] = ["nonexistent_group"]
+            bad_route["alerting"]["routing_rules"]["SFTP_DISALLOWED_FILE"] = ["missing_group"]
             p2 = tmp_path / "bad_route.json"
             p2.write_text(json.dumps(bad_route), encoding="utf-8")
             with patch.dict(os.environ, env_vars, clear=False):
                 with self.assertRaises(ConfigError):
                     load_config(p2, base_dir=tmp_path, load_env=False)
 
-            # 3. Missing required SFTP password env var
             p3 = tmp_path / "valid.json"
             p3.write_text(json.dumps(base_data), encoding="utf-8")
             with patch.dict(os.environ, {**env_vars, "SFTP_PASSWORD": ""}, clear=False):
@@ -131,6 +146,7 @@ class TestConfigAndModels(unittest.TestCase):
                     load_config(p3, base_dir=tmp_path, load_env=False)
 
     def test_models_and_logger(self) -> None:
+        """Verify Issue key generation, report serialization, and file logging."""
         issue = Issue(
             stage="SFTP",
             flow="MTX",
@@ -157,7 +173,12 @@ class TestConfigAndModels(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             log_dir = Path(tmp_dir) / "logs"
-            logger = setup_logger(log_dir, log_level="DEBUG", max_retention_days=7, reset_handlers=True)
+            logger = setup_logger(
+                log_dir,
+                log_level="DEBUG",
+                max_retention_days=7,
+                reset_handlers=True,
+            )
             log_event(logger, "INFO", "UnitTest", "Phase 1 logger verification")
             for handler in list(logger.handlers):
                 handler.close()

@@ -1,19 +1,22 @@
 """Configuration loader, environment secret resolver, and schema validator.
 
 All operational paths, hosts, file patterns, thresholds, schedules, and alert
-routing rules live in external JSON configuration and environment variables.
+routing rules live in external JSON configuration and `.env` secrets rather than
+hardcoded Python constants.
 """
 
-from dataclasses import dataclass, field
-from datetime import time
+from __future__ import annotations
+
 import json
 import os
-from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
-
 
 VALID_WEEKDAYS = {
     "Monday",
@@ -32,14 +35,21 @@ class ConfigError(ValueError):
     """Raised when configuration JSON or required environment secrets are invalid."""
 
 
-def _require_dict(parent: Dict[str, Any], key: str, context: str) -> Dict[str, Any]:
+def _require_dict(parent: dict[str, Any], key: str, context: str) -> dict[str, Any]:
+    """Extract a required JSON object or raise a descriptive ConfigError."""
     val = parent.get(key)
     if not isinstance(val, dict):
         raise ConfigError(f"Missing or invalid object '{context}.{key}'.")
     return val
 
 
-def _require_str(parent: Dict[str, Any], key: str, context: str, allow_empty: bool = False) -> str:
+def _require_str(
+    parent: dict[str, Any],
+    key: str,
+    context: str,
+    allow_empty: bool = False,
+) -> str:
+    """Extract a required string field and optionally reject blank values."""
     val = parent.get(key)
     if not isinstance(val, str):
         raise ConfigError(f"Missing or invalid string '{context}.{key}'.")
@@ -49,7 +59,8 @@ def _require_str(parent: Dict[str, Any], key: str, context: str, allow_empty: bo
     return stripped
 
 
-def _optional_str(parent: Dict[str, Any], key: str, default: str = "") -> str:
+def _optional_str(parent: dict[str, Any], key: str, default: str = "") -> str:
+    """Extract an optional string field, treating null/missing as the default."""
     val = parent.get(key, default)
     if val is None:
         return default
@@ -59,13 +70,15 @@ def _optional_str(parent: Dict[str, Any], key: str, default: str = "") -> str:
 
 
 def _require_int(
-    parent: Dict[str, Any],
+    parent: dict[str, Any],
     key: str,
     context: str,
-    min_value: Optional[int] = None,
-    max_value: Optional[int] = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
 ) -> int:
+    """Extract a required integer field (rejecting booleans) with bounds checks."""
     val = parent.get(key)
+    # In Python bool subclasses int, so explicitly exclude booleans here.
     if isinstance(val, bool) or not isinstance(val, int):
         raise ConfigError(f"Missing or invalid integer '{context}.{key}'.")
     if min_value is not None and val < min_value:
@@ -76,11 +89,12 @@ def _require_int(
 
 
 def _optional_int(
-    parent: Dict[str, Any],
+    parent: dict[str, Any],
     key: str,
     context: str,
-    min_value: Optional[int] = None,
-) -> Optional[int]:
+    min_value: int | None = None,
+) -> int | None:
+    """Extract an integer threshold that may be explicitly set to null (disabled)."""
     val = parent.get(key)
     if val is None:
         return None
@@ -91,14 +105,16 @@ def _optional_int(
     return val
 
 
-def _require_bool(parent: Dict[str, Any], key: str, context: str) -> bool:
+def _require_bool(parent: dict[str, Any], key: str, context: str) -> bool:
+    """Extract a required boolean field."""
     val = parent.get(key)
     if not isinstance(val, bool):
         raise ConfigError(f"Missing or invalid boolean '{context}.{key}'.")
     return val
 
 
-def _require_str_list(parent: Dict[str, Any], key: str, context: str) -> List[str]:
+def _require_str_list(parent: dict[str, Any], key: str, context: str) -> list[str]:
+    """Extract a required list of strings and strip surrounding whitespace."""
     val = parent.get(key)
     if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
         raise ConfigError(f"Missing or invalid string list '{context}.{key}'.")
@@ -106,6 +122,7 @@ def _require_str_list(parent: Dict[str, Any], key: str, context: str) -> List[st
 
 
 def _validate_regex(pattern: str, context: str) -> str:
+    """Compile a configured regex at load time so syntax errors fail immediately."""
     try:
         re.compile(pattern)
     except re.error as exc:
@@ -114,6 +131,7 @@ def _validate_regex(pattern: str, context: str) -> str:
 
 
 def _validate_hhmm(value: str, context: str) -> str:
+    """Verify a 24-hour HH:MM time string."""
     parts = value.split(":")
     if len(parts) != 2:
         raise ConfigError(f"'{context}' must be in HH:MM format (got '{value}').")
@@ -121,12 +139,15 @@ def _validate_hhmm(value: str, context: str) -> str:
         hour, minute = int(parts[0]), int(parts[1])
         time(hour=hour, minute=minute)
     except ValueError as exc:
-        raise ConfigError(f"'{context}' must be a valid 24h HH:MM time (got '{value}').") from exc
+        raise ConfigError(
+            f"'{context}' must be a valid 24h HH:MM time (got '{value}')."
+        ) from exc
     return value
 
 
-def _validate_weekdays(days: Iterable[str], context: str) -> List[str]:
-    result = []
+def _validate_weekdays(days: Iterable[str], context: str) -> list[str]:
+    """Validate weekday names against standard full English day names."""
+    result: list[str] = []
     for day in days:
         if day not in VALID_WEEKDAYS:
             raise ConfigError(f"Invalid weekday '{day}' in '{context}'.")
@@ -135,6 +156,7 @@ def _validate_weekdays(days: Iterable[str], context: str) -> List[str]:
 
 
 def _resolve_env_value(env_var_name: str) -> str:
+    """Safely look up a secret or credential from process environment variables."""
     if not env_var_name:
         return ""
     return os.getenv(env_var_name, "").strip()
@@ -166,7 +188,7 @@ class ExpectedScheduleConfig:
     """Optional daily arrival cutoff expectation."""
 
     enabled: bool
-    days_of_week: List[str]
+    days_of_week: list[str]
     expected_by_time: str
 
 
@@ -177,10 +199,10 @@ class SFTPConnectionConfig:
     host: str
     port: int
     username: str
-    auth_type: str  # "password" | "key"
+    auth_type: str  # "password" or "key"
     password_env_var: str
     ssh_key_path: str
-    host_key_policy: str  # "strict" | "auto_add"
+    host_key_policy: str  # "strict" or "auto_add"
     known_hosts_path: str
     timeout_seconds: int
 
@@ -193,9 +215,9 @@ class SFTPConnectionConfig:
 class SFTPFileRules:
     """Allowed file extensions and naming patterns for an SFTP flow."""
 
-    allowed_extensions: List[str]
+    allowed_extensions: list[str]
     filename_pattern: str
-    ignore_patterns: List[str]
+    ignore_patterns: list[str]
 
 
 @dataclass(frozen=True)
@@ -203,15 +225,15 @@ class SFTPThresholds:
     """Age and absence thresholds for an SFTP flow."""
 
     stuck_minutes: int
-    inactivity_minutes: Optional[int]
-    inactivity_active_days: List[str]
+    inactivity_minutes: int | None
+    inactivity_active_days: list[str]
     inactivity_active_hours: ActiveHoursConfig
     expected_schedule: ExpectedScheduleConfig
 
 
 @dataclass(frozen=True)
 class SFTPFlowConfig:
-    """Configuration for one logical SFTP file flow (e.g., LXT or MTX)."""
+    """Configuration for one logical SFTP file flow (for example LXT or MTX)."""
 
     name: str
     enabled: bool
@@ -225,14 +247,14 @@ class SFTPFlowConfig:
 class NetworkShareConnectionConfig:
     """SMB or local filesystem connection settings for the network share."""
 
-    mode: str  # "smb" | "local"
+    mode: str  # "smb" or "local"
     host: str
     share_path: str
     username_env_var: str
     password_env_var: str
     timeout_seconds: int
 
-    def resolve_credentials(self) -> Tuple[str, str]:
+    def resolve_credentials(self) -> tuple[str, str]:
         """Return (username, password) from configured environment variables."""
         return (
             _resolve_env_value(self.username_env_var),
@@ -242,15 +264,15 @@ class NetworkShareConnectionConfig:
 
 @dataclass(frozen=True)
 class NetworkSharePatterns:
-    """Filename and directory patterns across the network share extraction stages."""
+    """Filename and directory patterns across network share extraction stages."""
 
     inbound_zip: str
     extracted_xml: str
     date_folder: str
     lxt_file: str
     archive_subfolder: str
-    ignored_root_files: List[str]
-    ignored_root_extensions: List[str]
+    ignored_root_files: list[str]
+    ignored_root_extensions: list[str]
 
 
 @dataclass(frozen=True)
@@ -261,8 +283,8 @@ class NetworkShareThresholds:
     xml_stuck_minutes: int
     lxt_unprocessed_minutes: int
     zero_byte_grace_minutes: int
-    zip_inactivity_minutes: Optional[int]
-    inactivity_active_days: List[str]
+    zip_inactivity_minutes: int | None
+    inactivity_active_days: list[str]
     inactivity_active_hours: ActiveHoursConfig
     expected_schedule: ExpectedScheduleConfig
 
@@ -284,16 +306,16 @@ class SmtpConfig:
 
     host: str
     port: int
-    security: str  # "starttls" | "ssl" | "none"
-    auth_mode: str  # "login" | "none"
+    security: str  # "starttls", "ssl", or "none"
+    auth_mode: str  # "login" or "none"
     username_env_var: str
     password_env_var: str
     from_address: str
     from_address_env_var: str
-    envelope_from: Optional[str]
+    envelope_from: str | None
     timeout_seconds: int
 
-    def resolve_credentials(self) -> Tuple[str, str]:
+    def resolve_credentials(self) -> tuple[str, str]:
         """Return (username, password) from configured environment variables."""
         return (
             _resolve_env_value(self.username_env_var),
@@ -301,7 +323,7 @@ class SmtpConfig:
         )
 
     def resolve_from_address(self) -> str:
-        """Return sender address from config or configured env var."""
+        """Return the sender address from config or the configured env variable."""
         if self.from_address:
             return self.from_address
         return _resolve_env_value(self.from_address_env_var)
@@ -317,11 +339,11 @@ class AlertingConfig:
     cooldown_minutes: int
     send_recovery_alert: bool
     dry_run_mailbox_dir: str
-    recipient_groups: Dict[str, List[str]]
-    routing_rules: Dict[str, List[str]]
+    recipient_groups: dict[str, list[str]]
+    routing_rules: dict[str, list[str]]
 
-    def resolve_recipients(self, issue_code: str) -> List[str]:
-        """Expand routing rule targets (group names or literal addresses) for an issue code."""
+    def resolve_recipients(self, issue_code: str) -> list[str]:
+        """Expand routing targets (group names or addresses) for an issue code."""
         targets = self.routing_rules.get(issue_code)
         if targets is None:
             targets = self.routing_rules.get("*", [])
@@ -334,7 +356,7 @@ class LocalReportConfig:
 
     enabled: bool
     directory: str
-    formats: List[str]
+    formats: list[str]
     retention_days: int
 
 
@@ -343,9 +365,9 @@ class EmailReportConfig:
     """Settings for emailing monitoring reports."""
 
     enabled: bool
-    recipients: List[str]
+    recipients: list[str]
     subject_prefix: str
-    schedule_mode: str  # "every_run" | "daily_at"
+    schedule_mode: str  # "every_run" or "daily_at"
     send_at_time: str
 
 
@@ -363,29 +385,29 @@ class AppConfig:
     """Top-level validated application configuration."""
 
     general: GeneralConfig
-    sftp_flows: List[SFTPFlowConfig]
+    sftp_flows: list[SFTPFlowConfig]
     network_share: NetworkShareConfig
     alerting: AlertingConfig
     reporting: ReportingConfig
     base_dir: Path = field(default_factory=Path.cwd)
 
     def resolve_path(self, path_str: str) -> Path:
-        """Resolve relative paths against base_dir while preserving absolute/UNC paths."""
+        """Resolve relative paths against base_dir; preserve absolute/UNC paths."""
         if path_str.startswith("\\\\"):
             return Path(path_str)
-        p = Path(path_str)
-        if p.is_absolute():
-            return p
-        return (self.base_dir / p).resolve()
+        path = Path(path_str)
+        if path.is_absolute():
+            return path
+        return (self.base_dir / path).resolve()
 
 
 def expand_recipient_targets(
     targets: Iterable[str],
-    recipient_groups: Dict[str, List[str]],
-) -> List[str]:
-    """Resolve group names and direct email strings into a deduplicated ordered list."""
-    resolved: List[str] = []
-    seen = set()
+    recipient_groups: dict[str, list[str]],
+) -> list[str]:
+    """Resolve group names and direct email strings into a deduplicated list."""
+    resolved: list[str] = []
+    seen: set[str] = set()
     for target in targets:
         entries = recipient_groups.get(target, [target] if "@" in target else [])
         for addr in entries:
@@ -396,26 +418,40 @@ def expand_recipient_targets(
     return resolved
 
 
-def _parse_active_hours(raw: Dict[str, Any], context: str) -> ActiveHoursConfig:
+def _parse_active_hours(raw: dict[str, Any], context: str) -> ActiveHoursConfig:
+    """Parse and validate an active-hours window block."""
     enabled = _require_bool(raw, "enabled", context)
     start = _validate_hhmm(_require_str(raw, "start", context), f"{context}.start")
     end = _validate_hhmm(_require_str(raw, "end", context), f"{context}.end")
     return ActiveHoursConfig(enabled=enabled, start=start, end=end)
 
 
-def _parse_expected_schedule(raw: Dict[str, Any], context: str) -> ExpectedScheduleConfig:
+def _parse_expected_schedule(
+    raw: dict[str, Any],
+    context: str,
+) -> ExpectedScheduleConfig:
+    """Parse and validate a daily expected-arrival schedule block."""
     enabled = _require_bool(raw, "enabled", context)
-    days = _validate_weekdays(_require_str_list(raw, "days_of_week", context), f"{context}.days_of_week")
-    expected_by = _validate_hhmm(_require_str(raw, "expected_by_time", context), f"{context}.expected_by_time")
-    return ExpectedScheduleConfig(enabled=enabled, days_of_week=days, expected_by_time=expected_by)
+    days_raw = _require_str_list(raw, "days_of_week", context)
+    days = _validate_weekdays(days_raw, f"{context}.days_of_week")
+    expected_by = _validate_hhmm(
+        _require_str(raw, "expected_by_time", context),
+        f"{context}.expected_by_time",
+    )
+    return ExpectedScheduleConfig(
+        enabled=enabled,
+        days_of_week=days,
+        expected_by_time=expected_by,
+    )
 
 
-def _parse_sftp_flows(raw_list: Any) -> List[SFTPFlowConfig]:
+def _parse_sftp_flows(raw_list: Any) -> list[SFTPFlowConfig]:
+    """Parse and validate all configured SFTP pipeline flows (such as LXT/MTX)."""
     if not isinstance(raw_list, list) or not raw_list:
         raise ConfigError("'sftp_flows' must be a non-empty list of SFTP flow objects.")
 
-    flows: List[SFTPFlowConfig] = []
-    seen_names = set()
+    flows: list[SFTPFlowConfig] = []
+    seen_names: set[str] = set()
 
     for idx, item in enumerate(raw_list):
         ctx = f"sftp_flows[{idx}]"
@@ -430,13 +466,16 @@ def _parse_sftp_flows(raw_list: Any) -> List[SFTPFlowConfig]:
         enabled = _require_bool(item, "enabled", ctx)
         conn_raw = _require_dict(item, "connection", ctx)
         conn_ctx = f"{ctx}.connection"
+
         auth_type = _require_str(conn_raw, "auth_type", conn_ctx).lower()
         if auth_type not in {"password", "key"}:
             raise ConfigError(f"'{conn_ctx}.auth_type' must be 'password' or 'key'.")
 
         host_key_policy = _require_str(conn_raw, "host_key_policy", conn_ctx).lower()
         if host_key_policy not in {"strict", "auto_add"}:
-            raise ConfigError(f"'{conn_ctx}.host_key_policy' must be 'strict' or 'auto_add'.")
+            raise ConfigError(
+                f"'{conn_ctx}.host_key_policy' must be 'strict' or 'auto_add'."
+            )
 
         connection = SFTPConnectionConfig(
             host=_require_str(conn_raw, "host", conn_ctx),
@@ -447,28 +486,36 @@ def _parse_sftp_flows(raw_list: Any) -> List[SFTPFlowConfig]:
             ssh_key_path=_optional_str(conn_raw, "ssh_key_path"),
             host_key_policy=host_key_policy,
             known_hosts_path=_optional_str(conn_raw, "known_hosts_path"),
-            timeout_seconds=_require_int(conn_raw, "timeout_seconds", conn_ctx, min_value=1),
+            timeout_seconds=_require_int(
+                conn_raw, "timeout_seconds", conn_ctx, min_value=1
+            ),
         )
 
+        # Only enforce secret presence for enabled flows so inactive flows do not block runs.
         if enabled:
             if connection.auth_type == "password" and not connection.resolve_password():
                 raise ConfigError(
-                    f"SFTP flow '{name}' requires password env var '{connection.password_env_var}' to be set."
+                    f"SFTP flow '{name}' requires password env var "
+                    f"'{connection.password_env_var}' to be set."
                 )
             if connection.auth_type == "key" and not connection.ssh_key_path:
-                raise ConfigError(f"SFTP flow '{name}' uses auth_type='key' but 'ssh_key_path' is empty.")
+                raise ConfigError(
+                    f"SFTP flow '{name}' uses auth_type='key' but 'ssh_key_path' is empty."
+                )
 
         remote_directory = _require_str(item, "remote_directory", ctx)
         rules_raw = _require_dict(item, "file_rules", ctx)
         rules_ctx = f"{ctx}.file_rules"
-        allowed_exts = [ext.lower() for ext in _require_str_list(rules_raw, "allowed_extensions", rules_ctx)]
+
+        raw_exts = _require_str_list(rules_raw, "allowed_extensions", rules_ctx)
+        allowed_exts = [ext.lower() for ext in raw_exts]
         filename_pattern = _validate_regex(
             _require_str(rules_raw, "filename_pattern", rules_ctx),
             f"{rules_ctx}.filename_pattern",
         )
         ignore_patterns = [
-            _validate_regex(p, f"{rules_ctx}.ignore_patterns")
-            for p in _require_str_list(rules_raw, "ignore_patterns", rules_ctx)
+            _validate_regex(pat, f"{rules_ctx}.ignore_patterns")
+            for pat in _require_str_list(rules_raw, "ignore_patterns", rules_ctx)
         ]
         file_rules = SFTPFileRules(
             allowed_extensions=allowed_exts,
@@ -478,13 +525,18 @@ def _parse_sftp_flows(raw_list: Any) -> List[SFTPFlowConfig]:
 
         thresh_raw = _require_dict(item, "thresholds", ctx)
         thresh_ctx = f"{ctx}.thresholds"
+        active_days = _validate_weekdays(
+            _require_str_list(thresh_raw, "inactivity_active_days", thresh_ctx),
+            f"{thresh_ctx}.inactivity_active_days",
+        )
         thresholds = SFTPThresholds(
-            stuck_minutes=_require_int(thresh_raw, "stuck_minutes", thresh_ctx, min_value=1),
-            inactivity_minutes=_optional_int(thresh_raw, "inactivity_minutes", thresh_ctx, min_value=1),
-            inactivity_active_days=_validate_weekdays(
-                _require_str_list(thresh_raw, "inactivity_active_days", thresh_ctx),
-                f"{thresh_ctx}.inactivity_active_days",
+            stuck_minutes=_require_int(
+                thresh_raw, "stuck_minutes", thresh_ctx, min_value=1
             ),
+            inactivity_minutes=_optional_int(
+                thresh_raw, "inactivity_minutes", thresh_ctx, min_value=1
+            ),
+            inactivity_active_days=active_days,
             inactivity_active_hours=_parse_active_hours(
                 _require_dict(thresh_raw, "inactivity_active_hours", thresh_ctx),
                 f"{thresh_ctx}.inactivity_active_hours",
@@ -509,7 +561,8 @@ def _parse_sftp_flows(raw_list: Any) -> List[SFTPFlowConfig]:
     return flows
 
 
-def _parse_network_share(raw: Dict[str, Any]) -> NetworkShareConfig:
+def _parse_network_share(raw: dict[str, Any]) -> NetworkShareConfig:
+    """Parse and validate network share connection, patterns, and thresholds."""
     ctx = "network_share"
     enabled = _require_bool(raw, "enabled", ctx)
     name = _require_str(raw, "name", ctx)
@@ -526,7 +579,9 @@ def _parse_network_share(raw: Dict[str, Any]) -> NetworkShareConfig:
         share_path=_require_str(conn_raw, "share_path", conn_ctx),
         username_env_var=_optional_str(conn_raw, "username_env_var"),
         password_env_var=_optional_str(conn_raw, "password_env_var"),
-        timeout_seconds=_require_int(conn_raw, "timeout_seconds", conn_ctx, min_value=1),
+        timeout_seconds=_require_int(
+            conn_raw, "timeout_seconds", conn_ctx, min_value=1
+        ),
     )
 
     if enabled and mode == "smb":
@@ -539,28 +594,62 @@ def _parse_network_share(raw: Dict[str, Any]) -> NetworkShareConfig:
 
     patt_raw = _require_dict(raw, "patterns", ctx)
     patt_ctx = f"{ctx}.patterns"
+    inbound_zip = _validate_regex(
+        _require_str(patt_raw, "inbound_zip", patt_ctx),
+        f"{patt_ctx}.inbound_zip",
+    )
+    extracted_xml = _validate_regex(
+        _require_str(patt_raw, "extracted_xml", patt_ctx),
+        f"{patt_ctx}.extracted_xml",
+    )
+    date_folder = _validate_regex(
+        _require_str(patt_raw, "date_folder", patt_ctx),
+        f"{patt_ctx}.date_folder",
+    )
+    lxt_file = _validate_regex(
+        _require_str(patt_raw, "lxt_file", patt_ctx),
+        f"{patt_ctx}.lxt_file",
+    )
+    ignored_files = [
+        f.lower() for f in _require_str_list(patt_raw, "ignored_root_files", patt_ctx)
+    ]
+    ignored_exts = [
+        e.lower()
+        for e in _require_str_list(patt_raw, "ignored_root_extensions", patt_ctx)
+    ]
     patterns = NetworkSharePatterns(
-        inbound_zip=_validate_regex(_require_str(patt_raw, "inbound_zip", patt_ctx), f"{patt_ctx}.inbound_zip"),
-        extracted_xml=_validate_regex(_require_str(patt_raw, "extracted_xml", patt_ctx), f"{patt_ctx}.extracted_xml"),
-        date_folder=_validate_regex(_require_str(patt_raw, "date_folder", patt_ctx), f"{patt_ctx}.date_folder"),
-        lxt_file=_validate_regex(_require_str(patt_raw, "lxt_file", patt_ctx), f"{patt_ctx}.lxt_file"),
+        inbound_zip=inbound_zip,
+        extracted_xml=extracted_xml,
+        date_folder=date_folder,
+        lxt_file=lxt_file,
         archive_subfolder=_require_str(patt_raw, "archive_subfolder", patt_ctx),
-        ignored_root_files=[f.lower() for f in _require_str_list(patt_raw, "ignored_root_files", patt_ctx)],
-        ignored_root_extensions=[e.lower() for e in _require_str_list(patt_raw, "ignored_root_extensions", patt_ctx)],
+        ignored_root_files=ignored_files,
+        ignored_root_extensions=ignored_exts,
     )
 
     thresh_raw = _require_dict(raw, "thresholds", ctx)
     thresh_ctx = f"{ctx}.thresholds"
+    active_days = _validate_weekdays(
+        _require_str_list(thresh_raw, "inactivity_active_days", thresh_ctx),
+        f"{thresh_ctx}.inactivity_active_days",
+    )
     thresholds = NetworkShareThresholds(
-        zip_stuck_minutes=_require_int(thresh_raw, "zip_stuck_minutes", thresh_ctx, min_value=1),
-        xml_stuck_minutes=_require_int(thresh_raw, "xml_stuck_minutes", thresh_ctx, min_value=1),
-        lxt_unprocessed_minutes=_require_int(thresh_raw, "lxt_unprocessed_minutes", thresh_ctx, min_value=1),
-        zero_byte_grace_minutes=_require_int(thresh_raw, "zero_byte_grace_minutes", thresh_ctx, min_value=0),
-        zip_inactivity_minutes=_optional_int(thresh_raw, "zip_inactivity_minutes", thresh_ctx, min_value=1),
-        inactivity_active_days=_validate_weekdays(
-            _require_str_list(thresh_raw, "inactivity_active_days", thresh_ctx),
-            f"{thresh_ctx}.inactivity_active_days",
+        zip_stuck_minutes=_require_int(
+            thresh_raw, "zip_stuck_minutes", thresh_ctx, min_value=1
         ),
+        xml_stuck_minutes=_require_int(
+            thresh_raw, "xml_stuck_minutes", thresh_ctx, min_value=1
+        ),
+        lxt_unprocessed_minutes=_require_int(
+            thresh_raw, "lxt_unprocessed_minutes", thresh_ctx, min_value=1
+        ),
+        zero_byte_grace_minutes=_require_int(
+            thresh_raw, "zero_byte_grace_minutes", thresh_ctx, min_value=0
+        ),
+        zip_inactivity_minutes=_optional_int(
+            thresh_raw, "zip_inactivity_minutes", thresh_ctx, min_value=1
+        ),
+        inactivity_active_days=active_days,
         inactivity_active_hours=_parse_active_hours(
             _require_dict(thresh_raw, "inactivity_active_hours", thresh_ctx),
             f"{thresh_ctx}.inactivity_active_hours",
@@ -580,10 +669,17 @@ def _parse_network_share(raw: Dict[str, Any]) -> NetworkShareConfig:
     )
 
 
-def _parse_smtp(raw: Dict[str, Any], context: str, require_live_secrets: bool) -> SmtpConfig:
+def _parse_smtp(
+    raw: dict[str, Any],
+    context: str,
+    require_live_secrets: bool,
+) -> SmtpConfig:
+    """Parse and validate SMTP transport configuration."""
     security = _require_str(raw, "security", context).lower()
     if security not in {"starttls", "ssl", "none"}:
-        raise ConfigError(f"'{context}.security' must be 'starttls', 'ssl', or 'none'.")
+        raise ConfigError(
+            f"'{context}.security' must be 'starttls', 'ssl', or 'none'."
+        )
 
     auth_mode = _require_str(raw, "auth_mode", context).lower()
     if auth_mode not in {"login", "none"}:
@@ -605,7 +701,8 @@ def _parse_smtp(raw: Dict[str, Any], context: str, require_live_secrets: bool) -
     if require_live_secrets:
         if not smtp.resolve_from_address():
             raise ConfigError(
-                f"'{context}' requires either 'from_address' or env var '{smtp.from_address_env_var}'."
+                f"'{context}' requires 'from_address' or env var "
+                f"'{smtp.from_address_env_var}'."
             )
         if smtp.auth_mode == "login":
             user, pwd = smtp.resolve_credentials()
@@ -618,7 +715,8 @@ def _parse_smtp(raw: Dict[str, Any], context: str, require_live_secrets: bool) -
     return smtp
 
 
-def _parse_alerting(raw: Dict[str, Any]) -> AlertingConfig:
+def _parse_alerting(raw: dict[str, Any]) -> AlertingConfig:
+    """Parse and validate alerting, SMTP, recipient groups, and routing rules."""
     ctx = "alerting"
     enabled = _require_bool(raw, "enabled", ctx)
     dry_run_mailbox_dir = _optional_str(raw, "dry_run_mailbox_dir")
@@ -630,21 +728,30 @@ def _parse_alerting(raw: Dict[str, Any]) -> AlertingConfig:
     )
 
     groups_raw = _require_dict(raw, "recipient_groups", ctx)
-    recipient_groups: Dict[str, List[str]] = {}
+    recipient_groups: dict[str, list[str]] = {}
     for group_name, addresses in groups_raw.items():
-        if not isinstance(addresses, list) or not all(isinstance(a, str) for a in addresses):
-            raise ConfigError(f"'{ctx}.recipient_groups.{group_name}' must be a list of strings.")
+        if not isinstance(addresses, list) or not all(
+            isinstance(addr, str) for addr in addresses
+        ):
+            raise ConfigError(
+                f"'{ctx}.recipient_groups.{group_name}' must be a list of strings."
+            )
         recipient_groups[group_name] = [a.strip() for a in addresses if a.strip()]
 
     rules_raw = _require_dict(raw, "routing_rules", ctx)
-    routing_rules: Dict[str, List[str]] = {}
+    routing_rules: dict[str, list[str]] = {}
     for code, targets in rules_raw.items():
-        if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-            raise ConfigError(f"'{ctx}.routing_rules.{code}' must be a list of group names or email addresses.")
-        for t in targets:
-            if t not in recipient_groups and "@" not in t:
+        if not isinstance(targets, list) or not all(
+            isinstance(target, str) for target in targets
+        ):
+            raise ConfigError(
+                f"'{ctx}.routing_rules.{code}' must be a list of group names or emails."
+            )
+        for target in targets:
+            if target not in recipient_groups and "@" not in target:
                 raise ConfigError(
-                    f"Routing rule '{ctx}.routing_rules.{code}' references unknown recipient group '{t}'."
+                    f"Routing rule '{ctx}.routing_rules.{code}' references unknown "
+                    f"recipient group '{target}'."
                 )
         routing_rules[code] = [t.strip() for t in targets]
 
@@ -660,7 +767,11 @@ def _parse_alerting(raw: Dict[str, Any]) -> AlertingConfig:
     )
 
 
-def _parse_reporting(raw: Dict[str, Any], recipient_groups: Dict[str, List[str]]) -> ReportingConfig:
+def _parse_reporting(
+    raw: dict[str, Any],
+    recipient_groups: dict[str, list[str]],
+) -> ReportingConfig:
+    """Parse and validate local and email monitoring report settings."""
     ctx = "reporting"
     enabled = _require_bool(raw, "enabled", ctx)
 
@@ -669,7 +780,9 @@ def _parse_reporting(raw: Dict[str, Any], recipient_groups: Dict[str, List[str]]
     formats = [fmt.lower() for fmt in _require_str_list(local_raw, "formats", local_ctx)]
     invalid_formats = [fmt for fmt in formats if fmt not in VALID_REPORT_FORMATS]
     if invalid_formats:
-        raise ConfigError(f"Invalid report format(s) {invalid_formats} in '{local_ctx}.formats'.")
+        raise ConfigError(
+            f"Invalid report format(s) {invalid_formats} in '{local_ctx}.formats'."
+        )
 
     save_local = LocalReportConfig(
         enabled=_require_bool(local_raw, "enabled", local_ctx),
@@ -682,7 +795,9 @@ def _parse_reporting(raw: Dict[str, Any], recipient_groups: Dict[str, List[str]]
     email_ctx = f"{ctx}.send_email"
     schedule_mode = _require_str(email_raw, "schedule_mode", email_ctx).lower()
     if schedule_mode not in {"every_run", "daily_at"}:
-        raise ConfigError(f"'{email_ctx}.schedule_mode' must be 'every_run' or 'daily_at'.")
+        raise ConfigError(
+            f"'{email_ctx}.schedule_mode' must be 'every_run' or 'daily_at'."
+        )
 
     recipients = _require_str_list(email_raw, "recipients", email_ctx)
     for target in recipients:
@@ -702,22 +817,26 @@ def _parse_reporting(raw: Dict[str, Any], recipient_groups: Dict[str, List[str]]
         ),
     )
 
-    return ReportingConfig(enabled=enabled, save_local=save_local, send_email=send_email)
+    return ReportingConfig(
+        enabled=enabled,
+        save_local=save_local,
+        send_email=send_email,
+    )
 
 
 def load_config(
     config_path: Path,
-    base_dir: Optional[Path] = None,
-    env_path: Optional[Path] = None,
+    base_dir: Path | None = None,
+    env_path: Path | None = None,
     load_env: bool = True,
 ) -> AppConfig:
-    """Load and validate JSON configuration and .env secrets.
+    """Load and validate JSON configuration and `.env` secrets.
 
     Args:
         config_path: Path to the JSON configuration file.
         base_dir: Project root directory used to resolve relative paths.
-        env_path: Optional explicit path to a .env file; defaults to base_dir / '.env'.
-        load_env: Whether to load variables from the .env file before validating.
+        env_path: Optional explicit path to a `.env` file; defaults to `base_dir/.env`.
+        load_env: Whether to load variables from `.env` before validating secrets.
     """
     resolved_cfg_path = config_path.resolve()
     if not resolved_cfg_path.exists():
@@ -729,10 +848,11 @@ def load_config(
     if load_env:
         target_env = env_path if env_path is not None else (base_dir / ".env")
         if target_env.exists():
+            # Keep existing OS environment variables higher priority than .env defaults.
             load_dotenv(dotenv_path=target_env, override=False)
 
     try:
-        with open(resolved_cfg_path, "r", encoding="utf-8") as handle:
+        with open(resolved_cfg_path, encoding="utf-8") as handle:
             data = json.load(handle)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Invalid JSON in '{resolved_cfg_path}': {exc}") from exc
@@ -743,21 +863,30 @@ def load_config(
     gen_raw = _require_dict(data, "general", "root")
     log_level = _require_str(gen_raw, "log_level", "general").upper()
     if log_level not in VALID_LOG_LEVELS:
-        raise ConfigError(f"'general.log_level' must be one of {sorted(VALID_LOG_LEVELS)}.")
+        raise ConfigError(
+            f"'general.log_level' must be one of {sorted(VALID_LOG_LEVELS)}."
+        )
 
     general = GeneralConfig(
         environment=_require_str(gen_raw, "environment", "general"),
-        monitor_interval_minutes=_require_int(gen_raw, "monitor_interval_minutes", "general", min_value=1),
+        monitor_interval_minutes=_require_int(
+            gen_raw, "monitor_interval_minutes", "general", min_value=1
+        ),
         log_directory=_require_str(gen_raw, "log_directory", "general"),
         log_level=log_level,
-        max_log_retention_days=_require_int(gen_raw, "max_log_retention_days", "general", min_value=1),
+        max_log_retention_days=_require_int(
+            gen_raw, "max_log_retention_days", "general", min_value=1
+        ),
         state_file_path=_require_str(gen_raw, "state_file_path", "general"),
     )
 
     sftp_flows = _parse_sftp_flows(data.get("sftp_flows"))
     network_share = _parse_network_share(_require_dict(data, "network_share", "root"))
     alerting = _parse_alerting(_require_dict(data, "alerting", "root"))
-    reporting = _parse_reporting(_require_dict(data, "reporting", "root"), alerting.recipient_groups)
+    reporting = _parse_reporting(
+        _require_dict(data, "reporting", "root"),
+        alerting.recipient_groups,
+    )
 
     return AppConfig(
         general=general,
