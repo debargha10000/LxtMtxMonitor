@@ -1,12 +1,11 @@
-"""Structured console and daily rotating file logging utilities."""
+"""Structured console and date-stamped daily file logging utilities."""
 
 from __future__ import annotations
 
-import logging
-import sys
 from datetime import datetime, timedelta
-from logging.handlers import TimedRotatingFileHandler
+import logging
 from pathlib import Path
+import sys
 
 
 class ConsoleFormatter(logging.Formatter):
@@ -49,8 +48,40 @@ class PlainFileFormatter(logging.Formatter):
         return f"{timestamp} [{record.levelname:^8}] [{component}] {record.getMessage()}"
 
 
+class DailyDateFileHandler(logging.FileHandler):
+    """File handler that always writes to `monitor_YYYY-MM-DD.log` and rolls at midnight."""
+
+    def __init__(self, log_dir: Path, max_retention_days: int = 30) -> None:
+        """Open today's date-stamped log file inside `log_dir`."""
+        self.log_dir = log_dir
+        self.max_retention_days = max_retention_days
+        self.current_date = datetime.now().strftime("%Y-%m-%d")
+        target_file = self._build_path(self.current_date)
+        super().__init__(filename=str(target_file), encoding="utf-8")
+
+    def _build_path(self, date_str: str) -> Path:
+        """Construct the log file path for a YYYY-MM-DD date string."""
+        return self.log_dir / f"monitor_{date_str}.log"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Switch to a new date-stamped file if midnight passed during `--loop`."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        if today != self.current_date:
+            self.acquire()
+            try:
+                if today != self.current_date:
+                    self.close()
+                    self.current_date = today
+                    self.baseFilename = str(self._build_path(today).resolve())
+                    self.stream = self._open()
+                    cleanup_old_logs(self.log_dir, self.max_retention_days)
+            finally:
+                self.release()
+        super().emit(record)
+
+
 def cleanup_old_logs(log_dir: Path, max_retention_days: int) -> None:
-    """Delete rotated monitor log files older than the retention window."""
+    """Delete monitor log files older than the retention window."""
     if not log_dir.exists() or max_retention_days <= 0:
         return
 
@@ -73,7 +104,7 @@ def setup_logger(
     logger_name: str = "LxtMtxMonitor",
     reset_handlers: bool = False,
 ) -> logging.Logger:
-    """Configure and return the application logger with console and file handlers."""
+    """Configure and return the application logger with console and daily file handlers."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cleanup_old_logs(log_dir, max_retention_days)
 
@@ -96,15 +127,8 @@ def setup_logger(
     console_handler.setFormatter(ConsoleFormatter(use_color=use_color))
     logger.addHandler(console_handler)
 
-    # Write DEBUG+ events to disk even when console level is INFO for troubleshooting.
-    log_file = log_dir / "monitor.log"
-    file_handler = TimedRotatingFileHandler(
-        filename=str(log_file),
-        when="midnight",
-        interval=1,
-        backupCount=max_retention_days,
-        encoding="utf-8",
-    )
+    # Write DEBUG+ events to date-wise files even when console level is INFO.
+    file_handler = DailyDateFileHandler(log_dir, max_retention_days=max_retention_days)
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(PlainFileFormatter())
     logger.addHandler(file_handler)

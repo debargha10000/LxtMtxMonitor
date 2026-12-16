@@ -183,7 +183,8 @@ class TestConfigAndModels(unittest.TestCase):
             for handler in list(logger.handlers):
                 handler.close()
                 logger.removeHandler(handler)
-            self.assertTrue((log_dir / "monitor.log").exists())
+            expected_log = log_dir / f"monitor_{datetime.now().strftime('%Y-%m-%d')}.log"
+            self.assertTrue(expected_log.exists())
 
 
 if __name__ == "__main__":

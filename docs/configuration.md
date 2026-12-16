@@ -19,7 +19,7 @@ Config JSON fields ending in `_env_var` specify the environment variable name to
 ### `general`
 - `environment`: Display label shown in logs and reports.
 - `monitor_interval_minutes`: Default polling interval used by `--loop`.
-- `log_directory`: Directory for daily rotating `monitor.log` files.
+- `log_directory`: Directory for date-wise `monitor_YYYY-MM-DD.log` files.
 - `log_level`: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`.
 - `max_log_retention_days`: Days to retain rotated logs.
 - `state_file_path`: JSON file tracking active alerts, cooldowns, and last-seen activity.
