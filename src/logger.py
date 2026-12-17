@@ -1,11 +1,20 @@
-"""Structured console and date-stamped daily file logging utilities."""
+"""Structured console and date-stamped daily file logging utilities.
+
+Every monitoring run writes logs to two places at once:
+    1. **Console (stdout)**: Formatted with optional ANSI colors for easy reading
+       when running manually in a terminal.
+    2. **Daily log file (`logs/monitor_YYYY-MM-DD.log`)**: Plain text (no color
+       escape codes) capturing ``DEBUG`` and higher messages, automatically
+       switching files at midnight when running in ``--loop`` mode and deleting
+       logs older than ``max_retention_days``.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import logging
-from pathlib import Path
 import sys
+from datetime import datetime, timedelta
+from pathlib import Path
 
 
 class ConsoleFormatter(logging.Formatter):
@@ -21,13 +30,18 @@ class ConsoleFormatter(logging.Formatter):
     RESET = "\033[0m"
 
     def __init__(self, use_color: bool = True) -> None:
-        """Initialize the formatter and enable or disable ANSI colors."""
+        """Initialize the formatter and enable or disable ANSI colors.
+
+        Args:
+            use_color: When ``True``, wrap severity badges in terminal color codes.
+        """
         super().__init__()
         self.use_color = use_color
 
     def format(self, record: logging.LogRecord) -> str:
         """Format a log record with timestamp, severity badge, and component name."""
         timestamp = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S")
+        # `component` is passed via `extra={"component": ...}` in `log_event()`.
         component = getattr(record, "component", "Core")
         level = record.levelname
 
@@ -49,10 +63,20 @@ class PlainFileFormatter(logging.Formatter):
 
 
 class DailyDateFileHandler(logging.FileHandler):
-    """File handler that always writes to `monitor_YYYY-MM-DD.log` and rolls at midnight."""
+    """File handler that always writes to `monitor_YYYY-MM-DD.log` and rolls at midnight.
+
+    Unlike Python's built-in ``TimedRotatingFileHandler`` (which writes to
+    ``monitor.log`` and renames yesterday's file later), this handler writes
+    directly to a date-stamped filename from the very first line.
+    """
 
     def __init__(self, log_dir: Path, max_retention_days: int = 30) -> None:
-        """Open today's date-stamped log file inside `log_dir`."""
+        """Open today's date-stamped log file inside `log_dir`.
+
+        Args:
+            log_dir: Directory where daily log files are stored.
+            max_retention_days: Number of days to keep old log files.
+        """
         self.log_dir = log_dir
         self.max_retention_days = max_retention_days
         self.current_date = datetime.now().strftime("%Y-%m-%d")
@@ -67,6 +91,7 @@ class DailyDateFileHandler(logging.FileHandler):
         """Switch to a new date-stamped file if midnight passed during `--loop`."""
         today = datetime.now().strftime("%Y-%m-%d")
         if today != self.current_date:
+            # Lock the handler before swapping the underlying file stream.
             self.acquire()
             try:
                 if today != self.current_date:
@@ -81,7 +106,12 @@ class DailyDateFileHandler(logging.FileHandler):
 
 
 def cleanup_old_logs(log_dir: Path, max_retention_days: int) -> None:
-    """Delete monitor log files older than the retention window."""
+    """Delete monitor log files older than the retention window.
+
+    Args:
+        log_dir: Directory containing ``monitor_*.log`` files.
+        max_retention_days: Files modified more than this many days ago are deleted.
+    """
     if not log_dir.exists() or max_retention_days <= 0:
         return
 
@@ -104,7 +134,18 @@ def setup_logger(
     logger_name: str = "LxtMtxMonitor",
     reset_handlers: bool = False,
 ) -> logging.Logger:
-    """Configure and return the application logger with console and daily file handlers."""
+    """Configure and return the application logger with console and daily file handlers.
+
+    Args:
+        log_dir: Directory where daily log files should be written.
+        log_level: Minimum severity shown on the console (e.g., ``"INFO"``).
+        max_retention_days: How many days of old log files to keep.
+        logger_name: Python logger registry name.
+        reset_handlers: If ``True``, close and recreate existing handlers (used in tests).
+
+    Returns:
+        Configured ``logging.Logger`` instance ready for ``log_event()``.
+    """
     log_dir.mkdir(parents=True, exist_ok=True)
     cleanup_old_logs(log_dir, max_retention_days)
 
@@ -113,6 +154,7 @@ def setup_logger(
     logger.setLevel(numeric_level)
     logger.propagate = False
 
+    # Avoid attaching duplicate handlers if `run_cycle()` is called repeatedly in `--loop`.
     if logger.handlers:
         if not reset_handlers:
             return logger
@@ -121,6 +163,7 @@ def setup_logger(
             handler.close()
             logger.removeHandler(handler)
 
+    # Only emit ANSI colors when stdout is an interactive terminal (not redirected to a file).
     use_color = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(numeric_level)
@@ -142,7 +185,14 @@ def log_event(
     component: str,
     message: str,
 ) -> None:
-    """Emit a component-tagged log record when a logger instance is provided."""
+    """Emit a component-tagged log record when a logger instance is provided.
+
+    Args:
+        logger: Active logger returned by :func:`setup_logger`, or ``None`` in tests.
+        level: Severity name such as ``"INFO"``, ``"WARNING"``, or ``"ERROR"``.
+        component: Short subsystem label printed in brackets (e.g., ``"SFTPMonitor"``).
+        message: Human-readable log text.
+    """
     if logger is None:
         return
     numeric_level = getattr(logging, level.upper(), logging.INFO)

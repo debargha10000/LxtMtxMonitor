@@ -1,12 +1,35 @@
-"""Network share monitor covering the 3-phase LXT batch extraction and read stages."""
+"""Network share monitor covering the 3-phase LXT batch extraction and read stages.
+
+Beginner's guide to how the LXT network share pipeline works:
+    1. **Inbound ZIPs (`root/*.zip`)**: Another job copies ``LrfDataFile_*.zip``
+       from SFTP into the network share root folder.
+    2. **Batch Phase 1 & 2 (`lxtxtrct.bat` -> `lxtxtrct2.bat`)**: Unzips each
+       ``.zip`` into ``LrfDataFile_<id>_<YYMMDD>.xml`` in the root folder.
+    3. **Batch Phase 3 (`lxtxtrct3.bat`)**: Creates a ``YYMMDD`` date folder,
+       copies/renames the ``.xml`` into ``YYMMDD/<7-char>.lxt``, deletes the
+       ``.zip``, and moves the ``.xml`` into ``done``.
+    4. **Downstream pickup (`YYMMDD/read/*.lxt`)**: A downstream sales job
+       consumes ``YYMMDD/*.lxt`` and moves processed files into ``YYMMDD/read/``.
+
+    This monitor inspects all of those folders and detects:
+    - ``SHARE_CONNECTION_ERROR``: Share is unreachable or credentials failed.
+    - ``SHARE_ZIP_STUCK``: Inbound ZIPs waiting longer than ``zip_stuck_minutes``.
+    - ``SHARE_XML_STUCK``: Extracted XMLs waiting longer than ``xml_stuck_minutes``.
+    - ``SHARE_UNEXPECTED_FILE``: Malformed names (e.g., stray space before ``_``)
+      or rogue files that block batch scripts.
+    - ``SHARE_CORRUPT_FILE``: 0-byte empty files older than ``zero_byte_grace_minutes``.
+    - ``SHARE_LXT_UNPROCESSED``: ``.lxt`` files stuck in ``YYMMDD/`` past
+      ``lxt_unprocessed_minutes``.
+    - ``SHARE_NO_ACTIVITY_ZIP``: No new LXT arrivals within inactivity/schedule rules.
+"""
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Callable
 from datetime import datetime
-import logging
 from pathlib import Path
-import re
 
 from src.clients.smb_client import NetworkShareClient
 from src.config import NetworkShareConfig, NetworkShareConnectionConfig
@@ -22,14 +45,15 @@ def _default_share_client_factory(
     connection: NetworkShareConnectionConfig,
     base_dir: Path,
 ) -> NetworkShareClient:
-    """Create a standard NetworkShareClient using SMB or local mode."""
+    """Create a standard ``NetworkShareClient`` using SMB or local mode."""
     return NetworkShareClient(connection, base_dir=base_dir)
 
 
 def _join_share_path(base_path: str, child: str) -> str:
-    """Join a child name onto a UNC or local directory path cleanly."""
+    r"""Join a child name onto a UNC (``\\server\share``) or POSIX/local path."""
     sep = "\\" if base_path.startswith("\\\\") or "\\" in base_path else "/"
-    return f"{base_path.rstrip('/\\')}{sep}{child}"
+    trimmed_base_path = base_path.rstrip("/\\")
+    return f"{trimmed_base_path}{sep}{child}"
 
 
 class NetworkShareMonitor:
@@ -43,7 +67,15 @@ class NetworkShareMonitor:
         base_dir: Path | None = None,
         client_factory: ShareClientFactory | None = None,
     ) -> None:
-        """Initialize the network share monitor with config, state, and client factory."""
+        """Initialize the network share monitor with config, state, and client factory.
+
+        Args:
+            config: Validated network share configuration.
+            state_store: Persistent state tracker for activity timestamps.
+            logger: Optional application logger.
+            base_dir: Project root used to resolve relative paths in ``local`` mode.
+            client_factory: Optional factory used by tests to inject a mock client.
+        """
         self.config = config
         self.state_store = state_store
         self.logger = logger
@@ -90,7 +122,7 @@ class NetworkShareMonitor:
             return self._connection_failure(str(exc))
 
     def _connection_failure(self, detail: str) -> tuple[list[Issue], list[StageMetrics]]:
-        """Build a SHARE_CONNECTION_ERROR issue and ERROR stage metrics."""
+        """Build a ``SHARE_CONNECTION_ERROR`` issue and ``ERROR`` stage metrics."""
         issue = Issue(
             stage=self.config.name,
             flow="LXT",
@@ -141,7 +173,10 @@ class NetworkShareMonitor:
         root_oldest_age: float | None = None
         observed_activity_times: list[datetime] = []
 
-        # 1. Scan root directory (inbound ZIPs, extracted XMLs, ignored markers/bats).
+        # ------------------------------------------------------------------
+        # Step 1: Scan the network share root (inbound ZIPs, extracted XMLs,
+        # and skip benign items such as `done`, `thumbs.db`, and `.bat` files).
+        # ------------------------------------------------------------------
         for entry in root_entries:
             if entry.is_dir:
                 continue
@@ -153,6 +188,7 @@ class NetworkShareMonitor:
             if root_oldest_age is None or age_minutes > root_oldest_age:
                 root_oldest_age = age_minutes
 
+            # Flag 0-byte files only after grace minutes AND if not actively being written.
             if entry.size == 0 and age_minutes > thresholds.zero_byte_grace_minutes:
                 if not client.is_file_locked(entry.path):
                     corrupt_files.append(f"{entry.name} (0 bytes, Age: {int(age_minutes)}m)")
@@ -179,7 +215,10 @@ class NetworkShareMonitor:
                         f"Size: {round(entry.size / 1024.0, 2)} KB)"
                     )
 
-        # 2. Scan date-wise subdirectories (e.g. YYMMDD/*.lxt) and recent archive subfolders.
+        # ------------------------------------------------------------------
+        # Step 2: Scan date-wise subdirectories (YYMMDD/*.lxt) and check the
+        # archive ('read') folder in the newest 2 date directories.
+        # ------------------------------------------------------------------
         date_dirs = sorted(
             [
                 entry
@@ -239,7 +278,9 @@ class NetworkShareMonitor:
                             read_lxt_count += 1
                             observed_activity_times.append(arch.modified_time)
 
-        # 3. Update arrival activity tracking and evaluate prolonged absence.
+        # ------------------------------------------------------------------
+        # Step 3: Update persistent arrival activity and check prolonged absence.
+        # ------------------------------------------------------------------
         activity_key = "share:zip"
         zip_sigs = sorted(
             f"{rec.name}|{int(rec.modified_time.timestamp())}|{rec.size}"
@@ -257,9 +298,7 @@ class NetworkShareMonitor:
         for ts in observed_activity_times:
             self.state_store.bump_activity_timestamp(activity_key, ts, now)
 
-        last_activity, first_seen = self.state_store.get_activity_timestamps(
-            activity_key, now
-        )
+        last_activity, first_seen = self.state_store.get_activity_timestamps(activity_key, now)
         absence_reasons = evaluate_absence_reasons(
             now=now,
             last_activity_at=last_activity,
@@ -270,7 +309,9 @@ class NetworkShareMonitor:
             expected_schedule=thresholds.expected_schedule,
         )
 
-        # 4. Assemble detected issues.
+        # ------------------------------------------------------------------
+        # Step 4: Build structured Issue objects and StageMetrics summaries.
+        # ------------------------------------------------------------------
         issues: list[Issue] = []
         if stuck_zips:
             issues.append(

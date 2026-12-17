@@ -31,7 +31,9 @@ Each entry represents one logical SFTP flow (e.g., `LXT`, `MTX`). Flows sharing 
 - `connection`: `host`, `port`, `username`, `auth_type` (`"password"` or `"key"`), `password_env_var`, `ssh_key_path`, `host_key_policy` (`"strict"` or `"auto_add"`), `known_hosts_path`, `timeout_seconds`.
 - `file_rules`:
   - `allowed_extensions`: Extensions allowed in the directory (e.g., `[".zip"]`).
-  - `filename_pattern`: Regex matching valid filenames for this flow.
+  - `filename_pattern`: Regex matching valid filenames for this flow:
+    - LXT (`^LrfDataFile_[A-Za-z0-9]+_\d{6}\.zip$`): matches e.g. `LrfDataFile_BFS19_010826.zip`.
+    - MTX (`^\d+_EXP_\d{8}_V\d+_[A-Za-z0-9]+\.zip$`): matches e.g. `28301453_EXP_20251130_V0208_IRE.zip`.
   - `ignore_patterns`: Optional regexes for files to skip.
 - `thresholds`:
   - `stuck_minutes`: Alert if a matching file sits on SFTP longer than this.
@@ -42,7 +44,7 @@ Each entry represents one logical SFTP flow (e.g., `LXT`, `MTX`). Flows sharing 
 ### `network_share`
 - `enabled`, `name`
 - `connection`: `mode` (`"smb"` or `"local"`), `host`, `share_path`, `username_env_var`, `password_env_var`, `timeout_seconds`.
-- `patterns`: Regexes for `inbound_zip`, `extracted_xml`, `date_folder`, `lxt_file`, `archive_subfolder` (`"read"`), `ignored_root_files` (e.g., `["done", "thumbs.db"]`), `ignored_root_extensions` (e.g., `[".bat"]`).
+- `patterns`: Regexes for `inbound_zip` (e.g. `LrfDataFile_BFS19_010826.zip`), `extracted_xml` (e.g. `LrfDataFile_18263221_010826.xml`), `date_folder` (e.g. `261125`), `lxt_file` (e.g. `8263221.lxt`), `archive_subfolder` (`"read"`), `ignored_root_files` (e.g., `["done", "thumbs.db"]`), `ignored_root_extensions` (e.g., `[".bat"]`).
 - `thresholds`: `zip_stuck_minutes`, `xml_stuck_minutes`, `lxt_unprocessed_minutes`, `zero_byte_grace_minutes`, `zip_inactivity_minutes`, `inactivity_active_days`, `inactivity_active_hours`, `expected_schedule`.
 
 ### `alerting`
@@ -58,5 +60,5 @@ Each entry represents one logical SFTP flow (e.g., `LXT`, `MTX`). Flows sharing 
 
 ### `reporting`
 - `enabled`
-- `save_local`: `enabled`, `directory`, `formats` (any subset of `["html", "json", "csv"]`), `retention_days`.
+- `save_local`: `enabled`, `directory`, `formats` (any subset of `["html", "json", "csv"]`), `retention_days`. Files are saved under `<directory>/YYYY-MM-DD/monitor_report_YYYYMMDD_HHMMSS.<ext>` and auto-deleted after `retention_days`.
 - `send_email`: `enabled`, `recipients`, `subject_prefix`, `schedule_mode` (`"every_run"` or `"daily_at"`), `send_at_time` (`HH:MM`).

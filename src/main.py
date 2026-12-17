@@ -1,12 +1,27 @@
-"""CLI entrypoint orchestrating SFTP/share monitoring, alert routing, and reporting."""
+"""CLI entrypoint orchestrating SFTP/share monitoring, alert routing, and reporting.
+
+Beginner's guide to running this file:
+    This is the front door of the entire application. You can run it as:
+
+    - ``python -m src.main --check-connections``: Test SFTP, SMB, and SMTP logins.
+    - ``python -m src.main --dry-run``: Check pipelines and print the report
+      without saving state, writing report files, or sending emails.
+    - ``python -m src.main``: Run one full monitoring, alerting, and reporting cycle.
+    - ``python -m src.main --loop --interval 300``: Repeat every 300 seconds (5 min).
+
+    Exit codes returned to Windows Task Scheduler / shell scripts:
+    - ``0``: Everything is ``HEALTHY`` (or all connection checks passed).
+    - ``1``: At least one pipeline issue was found (``DEGRADED`` or ``ERROR``).
+    - ``2``: Configuration JSON or ``.env`` secret validation failed.
+"""
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
-from pathlib import Path
 import sys
 import time
+from datetime import datetime
+from pathlib import Path
 
 # Ensure project root is importable when invoked directly as `python src/main.py`.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -23,7 +38,16 @@ from src.state_store import StateStore  # noqa: E402
 
 
 def resolve_config_path(config_arg: str | None, use_local: bool, base_dir: Path) -> Path:
-    """Determine which configuration JSON file to load."""
+    """Determine which configuration JSON file to load.
+
+    Args:
+        config_arg: Explicit ``--config`` path supplied by the user, or ``None``.
+        use_local: When ``True``, shortcut to ``config/config.local.json``.
+        base_dir: Project root folder used to resolve relative paths.
+
+    Returns:
+        Resolved path to the JSON configuration file.
+    """
     if config_arg:
         candidate = Path(config_arg)
         return candidate if candidate.is_absolute() else (base_dir / candidate).resolve()
@@ -32,8 +56,18 @@ def resolve_config_path(config_arg: str | None, use_local: bool, base_dir: Path)
 
 
 def check_connections(config: AppConfig, base_dir: Path) -> int:
-    """Test live connectivity for enabled SFTP flows, network share, and SMTP."""
+    """Test live connectivity for enabled SFTP flows, network share, and SMTP.
+
+    Args:
+        config: Validated application configuration.
+        base_dir: Project root used to resolve relative SSH key paths.
+
+    Returns:
+        ``0`` if every enabled service connected successfully, else ``1``.
+    """
     all_ok = True
+    # Track already-verified (host, port, user, directory) tuples so shared SFTP
+    # locations are only connected to once.
     checked_sftp: set[tuple[str, int, str, str]] = set()
 
     for flow in config.sftp_flows:
@@ -48,8 +82,7 @@ def check_connections(config: AppConfig, base_dir: Path) -> int:
         )
         if loc_key in checked_sftp:
             print(
-                f"[PASS] SFTP ({flow.name}): shares verified location "
-                f"{flow.remote_directory}"
+                f"[PASS] SFTP ({flow.name}): shares verified location {flow.remote_directory}"
             )
             continue
         try:
@@ -108,7 +141,26 @@ def run_cycle(
     force_alert: bool = False,
     force_report_email: bool = False,
 ) -> int:
-    """Execute one full inspection, alerting, and reporting cycle."""
+    """Execute one full inspection, alerting, and reporting cycle.
+
+    Order of operations:
+        1. Configure console + daily file logging.
+        2. Load persistent state (``data/monitor_state.json``).
+        3. Inspect SFTP flows and the network share.
+        4. Build the :class:`~src.models.MonitorReport`.
+        5. Unless ``--dry-run`` is active: send routed alerts, save/email the
+           report, and atomically save updated state to disk.
+
+    Args:
+        config: Validated application configuration.
+        base_dir: Project root folder.
+        dry_run: If ``True``, skip sending emails, saving reports, and saving state.
+        force_alert: If ``True``, ignore alert cooldowns for this run.
+        force_report_email: If ``True``, force sending the report email immediately.
+
+    Returns:
+        ``0`` if overall status is ``HEALTHY``, else ``1``.
+    """
     started_at = time.monotonic()
     cycle_time = datetime.now()
 
@@ -147,13 +199,13 @@ def run_cycle(
 
     all_issues = sftp_issues + share_issues
     all_stages = sftp_metrics + share_metrics
-    elapsed = time.monotonic() - started_at
+    inspect_elapsed = time.monotonic() - started_at
 
     report = ReportGenerator.build_report(
         environment=config.general.environment,
         stages=all_stages,
         issues=all_issues,
-        duration_seconds=elapsed,
+        duration_seconds=inspect_elapsed,
         generated_at=cycle_time,
     )
 
@@ -184,12 +236,13 @@ def run_cycle(
         report_gen.generate_and_deliver(report, force_email=force_report_email)
         state_store.save(now=cycle_time)
 
+    total_elapsed = time.monotonic() - started_at
     log_event(
         logger,
         "INFO" if report.overall_status == "HEALTHY" else "WARNING",
         "Core",
         f"Cycle complete: status={report.overall_status}, issues={len(all_issues)}, "
-        f"duration={elapsed:.2f}s",
+        f"inspect={inspect_elapsed:.2f}s, total={total_elapsed:.2f}s",
     )
     return 0 if report.overall_status == "HEALTHY" else 1
 
@@ -251,7 +304,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, base_dir: Path | None = None) -> int:
-    """Parse CLI arguments, load configuration, and execute requested mode."""
+    """Parse CLI arguments, load configuration, and execute the requested mode."""
     root_dir = base_dir or PROJECT_ROOT
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -289,13 +342,16 @@ def main(argv: list[str] | None = None, base_dir: Path | None = None) -> int:
     print(f"[LOOP] Polling every {interval_sec}s. Press Ctrl+C to stop.")
     try:
         while True:
-            run_cycle(
-                config,
-                base_dir=root_dir,
-                dry_run=args.dry_run,
-                force_alert=args.force_alert,
-                force_report_email=args.force_report_email,
-            )
+            try:
+                run_cycle(
+                    config,
+                    base_dir=root_dir,
+                    dry_run=args.dry_run,
+                    force_alert=args.force_alert,
+                    force_report_email=args.force_report_email,
+                )
+            except Exception as exc:  # noqa: BLE001 - keep daemon loop alive on transient errors
+                sys.stderr.write(f"[LOOP] Unexpected error during cycle: {exc}\n")
             time.sleep(interval_sec)
     except KeyboardInterrupt:
         print("\n[LOOP] Monitor stopped.")

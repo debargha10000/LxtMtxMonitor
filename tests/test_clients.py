@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import stat
 import tempfile
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+from smbprotocol.exceptions import AccessDenied, SharingViolation
 
 from src.clients import (
     EmailClient,
@@ -114,6 +116,41 @@ class TestNetworkShareClient(unittest.TestCase):
                 names = {entry.name for entry in entries}
                 self.assertEqual(names, {"LrfDataFile_BFS19_010826.zip", "261125"})
                 self.assertFalse(client.is_file_locked(str(sample_file)))
+
+                # Read-only files must NOT be reported as locked in local mode.
+                ro_file = root / "readonly.zip"
+                ro_file.write_bytes(b"zipdata")
+                os.chmod(ro_file, stat.S_IREAD)
+                try:
+                    self.assertFalse(client.is_file_locked(str(ro_file)))
+                finally:
+                    os.chmod(ro_file, stat.S_IWRITE | stat.S_IREAD)
+
+    def test_smb_is_file_locked_distinguishes_sharing_violation_from_access_denied(
+        self,
+    ) -> None:
+        """Return True on SMB SharingViolation and False on read-only AccessDenied."""
+        conn = NetworkShareConnectionConfig(
+            mode="smb",
+            host="fileserver.example.com",
+            share_path="\\\\fileserver.example.com\\share",
+            username_env_var="TEST_NET_USER",
+            password_env_var="TEST_NET_PASS",
+            timeout_seconds=10,
+        )
+        with patch.dict(os.environ, {"TEST_NET_USER": "u", "TEST_NET_PASS": "p"}):
+            with patch("src.clients.smb_client.smbclient.register_session"):
+                client = NetworkShareClient(conn)
+                with patch(
+                    "src.clients.smb_client.smbclient.open_file",
+                    side_effect=SharingViolation(),
+                ):
+                    self.assertTrue(client.is_file_locked("\\\\fileserver\\share\\a.zip"))
+                with patch(
+                    "src.clients.smb_client.smbclient.open_file",
+                    side_effect=AccessDenied(),
+                ):
+                    self.assertFalse(client.is_file_locked("\\\\fileserver\\share\\a.zip"))
 
     def test_smb_mode_missing_credentials_raises_error(self) -> None:
         """Fail clearly when SMB credentials are not set in environment."""

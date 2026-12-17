@@ -17,7 +17,13 @@ Modular, configuration-driven monitor for **LXT** and **MTX** file transfer pipe
 - **Per-Issue Alert Routing & Cooldowns**:
   - Routes each issue code to configurable recipient groups or email addresses, consolidates alerts per recipient, enforces cooldowns, and sends routed recovery notifications.
 - **Transfer Monitoring Reports**:
-  - Saves local reports (`html`, `json`, `csv`) with retention cleanup and optionally emails summaries (`every_run` or `daily_at`).
+  - Saves local reports (`html`, `json`, `csv`) in date-wise folders (`reports/YYYY-MM-DD/`) with automatic retention cleanup and optionally emails mobile-responsive summaries (`every_run` or `daily_at`).
+
+## Documentation
+
+- [Architecture & Beginner's Guide](docs/architecture.md) — Plain-English walkthrough of the pipeline, state tracking, and every module.
+- [Configuration Reference](docs/configuration.md) — Full JSON and `.env` reference with filename pattern examples.
+- [Original Requirements](docs/requirement.md) — Background on the LXT/MTX pipeline and batch scripts.
 
 ## Project Layout
 
@@ -27,8 +33,11 @@ LxtMtxMonitor/
 ├── config/
 │   └── config.example.json      # Placeholder configuration template (copy to config.json)
 ├── docs/
+│   ├── architecture.md          # Beginner-friendly end-to-end walkthrough
 │   ├── configuration.md         # Full configuration reference
 │   └── requirement.md           # Original pipeline requirements
+├── reports/
+│   └── YYYY-MM-DD/              # Date-wise generated reports (HTML/JSON/CSV)
 ├── src/
 │   ├── main.py                  # CLI entrypoint
 │   ├── config.py                # JSON + .env loader and validator

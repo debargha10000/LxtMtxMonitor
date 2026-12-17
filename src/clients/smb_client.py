@@ -1,4 +1,19 @@
-"""SMB and local-filesystem abstraction for inspecting network share directories."""
+r"""SMB and local-filesystem abstraction for inspecting network share directories.
+
+Beginner's guide:
+    This client supports two connection modes configured in JSON under
+    ``network_share.connection.mode``:
+
+    - ``"smb"``: Connects directly to a Windows UNC share
+      (e.g., ``\\fileserver\shared\IN\LXT``) using ``smbprotocol``
+      (``smbclient``) and the credentials in ``.env``. Works even if the share
+      is not mapped to a drive letter.
+    - ``"local"``: Reads a normal local folder on disk (useful for automated
+      tests and offline simulations without an SMB server).
+
+    Both modes return the exact same :class:`~src.models.FileRecord` objects so
+    :class:`~src.monitors.share_monitor.NetworkShareMonitor` works identically.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +23,7 @@ from types import TracebackType
 
 import smbclient
 import smbclient.path
+from smbprotocol.exceptions import AccessDenied, SharingViolation
 
 from src.config import NetworkShareConnectionConfig
 from src.models import FileRecord
@@ -18,20 +34,25 @@ class NetworkShareClientError(RuntimeError):
 
 
 class NetworkShareClient:
-    """Unified directory reader supporting SMB shares (`smbprotocol`) and local paths."""
+    """Unified directory reader supporting SMB shares (``smbprotocol``) and local paths."""
 
     def __init__(
         self,
         config: NetworkShareConnectionConfig,
         base_dir: Path | None = None,
     ) -> None:
-        """Initialize the network share client."""
+        """Initialize the network share client.
+
+        Args:
+            config: Validated network share connection configuration.
+            base_dir: Project root used to resolve relative paths in ``"local"`` mode.
+        """
         self.config = config
         self.base_dir = base_dir or Path.cwd()
         self._connected = False
 
     def __enter__(self) -> NetworkShareClient:
-        """Register the SMB session when entering a context manager."""
+        """Register the SMB session when entering a ``with`` block."""
         self.connect()
         return self
 
@@ -41,16 +62,21 @@ class NetworkShareClient:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        """Reset connection state on context exit."""
+        """Reset connection state when exiting the ``with`` block."""
         self.close()
 
     def _resolve_local_path(self, raw_path: str) -> Path:
-        """Resolve a local filesystem path relative to base_dir when not absolute."""
+        """Resolve a local filesystem path relative to ``base_dir`` when not absolute."""
         path = Path(raw_path)
         return path if path.is_absolute() else (self.base_dir / path).resolve()
 
     def connect(self) -> None:
-        """Register an authenticated SMB session when running in `smb` mode."""
+        """Register an authenticated SMB session when running in ``smb`` mode.
+
+        Raises:
+            NetworkShareClientError: If SMB credentials are missing or session
+                registration fails.
+        """
         if self._connected:
             return
 
@@ -79,11 +105,11 @@ class NetworkShareClient:
             ) from exc
 
     def close(self) -> None:
-        """Mark the client closed (smbclient manages pooled session cleanup)."""
+        """Mark the client closed (``smbclient`` manages pooled session cleanup)."""
         self._connected = False
 
     def exists(self, target_path: str) -> bool:
-        """Return True if the file or directory exists on the share or local disk."""
+        """Return ``True`` if the file or directory exists on the share or local disk."""
         if not self._connected:
             self.connect()
 
@@ -138,7 +164,7 @@ class NetworkShareClient:
         return records
 
     def _list_smb_entries(self, directory: str) -> list[FileRecord]:
-        """Read directory entries over SMB using smbclient.scandir."""
+        """Read directory entries over SMB using ``smbclient.scandir``."""
         records: list[FileRecord] = []
         try:
             for entry in smbclient.scandir(directory):
@@ -165,7 +191,29 @@ class NetworkShareClient:
         return records
 
     def is_file_locked(self, file_path: str) -> bool:
-        """Check whether another process holds an exclusive lock on the file."""
+        """Check whether another process holds an active lock on ``file_path``.
+
+        Why check locks?
+            If another program is still copying a large ZIP/XML file right now,
+            we do not want to falsely flag it as "0-byte corrupt" or "stuck".
+
+        How it avoids false negatives on read-only shares:
+            - In ``smb`` mode, we open with ``mode="rb"`` and ``share_access=None``.
+              ``share_access=None`` asks the SMB server for an exclusive handle
+              (failing with ``SharingViolation`` if any writer/reader has it open)
+              **without** requiring write permission on the share. ``AccessDenied``
+              is treated as unlocked (``False``) so read-only service accounts do
+              not silently suppress stuck-file alerts.
+            - In ``local`` mode, we check ``r+b`` and distinguish Windows sharing
+              violations (``winerror == 32``) from read-only permission errors.
+
+        Args:
+            file_path: Full path to the file on the share or local disk.
+
+        Returns:
+            ``True`` if another process appears to hold a lock (or the file
+            vanished mid-check), else ``False``.
+        """
         if not self._connected:
             self.connect()
 
@@ -176,17 +224,37 @@ class NetworkShareClient:
             try:
                 with open(local_path, "r+b"):
                     return False
+            except PermissionError as exc:
+                # Windows ERROR_SHARING_VIOLATION (32) means another process holds the file.
+                if getattr(exc, "winerror", None) == 32:
+                    return True
+                # Otherwise it may simply be a read-only file; test read access cleanly.
+                try:
+                    with open(local_path, "rb"):
+                        return False
+                except OSError:
+                    return True
             except OSError:
                 return True
 
         try:
-            # Opening with r+b and no share_access tests if an exclusive lock is held.
-            with smbclient.open_file(file_path, mode="r+b"):
+            # Default share_access=None requests exclusive access using read-only mode.
+            with smbclient.open_file(file_path, mode="rb", share_access=None):
                 return False
-        except OSError:
+        except SharingViolation:
             return True
+        except FileNotFoundError:
+            # Vanished mid-scan because the batch mover already processed it.
+            return True
+        except AccessDenied:
+            # Lack of read ACL does not mean another process is writing the file.
+            return False
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 32:
+                return True
+            return False
         except Exception:
-            return True
+            return False
 
     def test_connection(self) -> int:
         """Verify share accessibility and return entry count in the configured root."""

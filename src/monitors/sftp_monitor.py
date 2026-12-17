@@ -1,13 +1,32 @@
-"""SFTP monitor supporting multiple configurable flows (e.g. LXT and MTX)."""
+"""SFTP monitor supporting multiple configurable flows (e.g., LXT and MTX).
+
+Beginner's guide:
+    Upstream systems drop ``.zip`` exports onto an SFTP server, and downstream
+    applications pick them up. If something goes wrong on SFTP, this monitor
+    catches four problems:
+
+    1. **Connection failure (``SFTP_CONNECTION_ERROR``)**: Cannot log in or list folder.
+    2. **Disallowed / unexpected files (``SFTP_DISALLOWED_FILE``)**: A non-``.zip``
+       file or a malformed filename appeared (which can stall upstream/downstream jobs).
+    3. **Stuck files (``SFTP_FILE_STUCK_<FLOW>``)**: A valid file has been sitting
+       on SFTP longer than ``stuck_minutes`` because the downstream mover stopped.
+    4. **No new files (``SFTP_NO_ACTIVITY_<FLOW>``)**: Upstream stopped generating
+       files according to ``inactivity_minutes`` or ``expected_schedule``.
+
+    Design note:
+        If ``LXT`` and ``MTX`` share the exact same SFTP server and folder, the
+        monitor opens **one** SFTP connection, lists the folder once, and routes
+        each file to the matching flow by its filename regex.
+"""
 
 from __future__ import annotations
 
+import logging
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime
-import logging
 from pathlib import Path
-import re
 
 from src.clients.sftp_client import SFTPClient
 from src.config import SFTPConnectionConfig, SFTPFlowConfig
@@ -23,7 +42,7 @@ def _default_sftp_client_factory(
     connection: SFTPConnectionConfig,
     base_dir: Path,
 ) -> SFTPClient:
-    """Create a standard Paramiko SFTPClient for production or test polling."""
+    """Create a standard Paramiko ``SFTPClient`` for production or test polling."""
     return SFTPClient(connection, base_dir=base_dir)
 
 
@@ -40,7 +59,16 @@ class SFTPMonitor:
         base_dir: Path | None = None,
         client_factory: SFTPClientFactory | None = None,
     ) -> None:
-        """Initialize the monitor with configured SFTP flows and shared state store."""
+        """Initialize the monitor with configured SFTP flows and shared state store.
+
+        Args:
+            flows: List of configured SFTP flow objects (such as LXT and MTX).
+            state_store: Persistent state tracker for activity timestamps.
+            logger: Optional application logger.
+            base_dir: Project root used to resolve relative SSH key paths.
+            client_factory: Optional factory function used by unit tests to inject
+                a mock SFTP client instead of connecting to a real server.
+        """
         self.flows = flows
         self.state_store = state_store
         self.logger = logger
@@ -51,7 +79,7 @@ class SFTPMonitor:
     def _group_flows_by_location(
         flows: list[SFTPFlowConfig],
     ) -> dict[tuple[str, int, str, str], list[SFTPFlowConfig]]:
-        """Group enabled flows sharing the same SFTP host/user/directory."""
+        """Group enabled flows sharing the same SFTP host, port, user, and directory."""
         grouped: dict[tuple[str, int, str, str], list[SFTPFlowConfig]] = defaultdict(list)
         for flow in flows:
             if not flow.enabled:
@@ -66,7 +94,14 @@ class SFTPMonitor:
         return grouped
 
     def inspect(self, now: datetime | None = None) -> tuple[list[Issue], list[StageMetrics]]:
-        """Inspect all configured SFTP locations and return detected issues and metrics."""
+        """Inspect all configured SFTP locations and return detected issues and metrics.
+
+        Args:
+            now: Optional clock override (primarily for deterministic unit tests).
+
+        Returns:
+            A tuple ``(issues, metrics)`` covering every configured SFTP flow.
+        """
         check_time = now or datetime.now()
         issues: list[Issue] = []
         metrics: list[StageMetrics] = []
@@ -167,30 +202,31 @@ class SFTPMonitor:
             )
             for flow in location_flows
         ]
-        allowed_union = {
-            ext for _, exts, _ in compiled_flows for ext in exts
-        }
+        # Only enforce an extension pre-filter if EVERY flow at this path specifies
+        # explicit allowed extensions; otherwise let the per-flow check decide.
+        all_restrict_ext = all(exts for _, exts, _ in compiled_flows)
+        allowed_union = {ext for _, exts, _ in compiled_flows for ext in exts}
 
+        # Ignore subdirectories on SFTP; we only validate files.
         files_only = [entry for entry in entries if not entry.is_dir]
-        flow_matches: dict[str, list[FileRecord]] = {
-            flow.name: [] for flow in location_flows
-        }
+        flow_matches: dict[str, list[FileRecord]] = {flow.name: [] for flow in location_flows}
         disallowed_files: list[str] = []
 
         for entry in files_only:
-            if any(pat.match(entry.name) for pat in compiled_ignore):
+            if any(pat.search(entry.name) for pat in compiled_ignore):
                 continue
 
             size_kb = round(entry.size / 1024.0, 2)
             ext = entry.extension.lower()
 
             # Reject any file whose extension is outside the configured allowed list.
-            if allowed_union and ext not in allowed_union:
+            if all_restrict_ext and allowed_union and ext not in allowed_union:
                 disallowed_files.append(
                     f"{entry.name} ({size_kb} KB, disallowed extension '{ext or 'none'}')"
                 )
                 continue
 
+            # Match the file against each flow's extension + filename regex rule.
             matched_any = False
             for flow, flow_exts, name_regex in compiled_flows:
                 if (not flow_exts or ext in flow_exts) and name_regex.match(entry.name):
@@ -283,7 +319,8 @@ class SFTPMonitor:
                 )
             )
 
-        # Track file signatures so unchanged stuck files do not refresh last_activity_at.
+        # Build file signatures (name|mtime|size) so identical stuck files do NOT
+        # look like new activity on the next poll.
         activity_key = f"sftp:{flow.name.lower()}"
         signatures = sorted(
             f"{rec.name}|{int(rec.modified_time.timestamp())}|{rec.size}"
@@ -298,9 +335,7 @@ class SFTPMonitor:
             observed_signatures=signatures,
             latest_file_mtime=latest_mtime,
         )
-        last_activity, first_seen = self.state_store.get_activity_timestamps(
-            activity_key, now
-        )
+        last_activity, first_seen = self.state_store.get_activity_timestamps(activity_key, now)
 
         absence_reasons = evaluate_absence_reasons(
             now=now,

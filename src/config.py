@@ -1,8 +1,19 @@
 """Configuration loader, environment secret resolver, and schema validator.
 
-All operational paths, hosts, file patterns, thresholds, schedules, and alert
-routing rules live in external JSON configuration and `.env` secrets rather than
-hardcoded Python constants.
+Beginner's guide:
+    This project intentionally separates **what the monitor does** (hosts, paths,
+    filename regexes, time thresholds, email routing in ``config/config.json``)
+    from **sensitive passwords** (stored in ``.env`` or OS environment variables).
+
+    How loading works:
+        1. ``load_config()`` reads ``.env`` (if present) into environment variables.
+        2. It reads and parses the JSON config file.
+        3. Helper functions like ``_require_str()``, ``_require_int()``, and
+           ``_validate_regex()`` verify every single field at startup so typos or
+           missing passwords fail immediately with a clear error message instead
+           of crashing halfway through a monitoring run.
+        4. All settings are returned as immutable (``frozen=True``) dataclasses
+           so nothing can accidentally modify config during execution.
 """
 
 from __future__ import annotations
@@ -473,9 +484,7 @@ def _parse_sftp_flows(raw_list: Any) -> list[SFTPFlowConfig]:
 
         host_key_policy = _require_str(conn_raw, "host_key_policy", conn_ctx).lower()
         if host_key_policy not in {"strict", "auto_add"}:
-            raise ConfigError(
-                f"'{conn_ctx}.host_key_policy' must be 'strict' or 'auto_add'."
-            )
+            raise ConfigError(f"'{conn_ctx}.host_key_policy' must be 'strict' or 'auto_add'.")
 
         connection = SFTPConnectionConfig(
             host=_require_str(conn_raw, "host", conn_ctx),
@@ -486,9 +495,7 @@ def _parse_sftp_flows(raw_list: Any) -> list[SFTPFlowConfig]:
             ssh_key_path=_optional_str(conn_raw, "ssh_key_path"),
             host_key_policy=host_key_policy,
             known_hosts_path=_optional_str(conn_raw, "known_hosts_path"),
-            timeout_seconds=_require_int(
-                conn_raw, "timeout_seconds", conn_ctx, min_value=1
-            ),
+            timeout_seconds=_require_int(conn_raw, "timeout_seconds", conn_ctx, min_value=1),
         )
 
         # Only enforce secret presence for enabled flows so inactive flows do not block runs.
@@ -530,9 +537,7 @@ def _parse_sftp_flows(raw_list: Any) -> list[SFTPFlowConfig]:
             f"{thresh_ctx}.inactivity_active_days",
         )
         thresholds = SFTPThresholds(
-            stuck_minutes=_require_int(
-                thresh_raw, "stuck_minutes", thresh_ctx, min_value=1
-            ),
+            stuck_minutes=_require_int(thresh_raw, "stuck_minutes", thresh_ctx, min_value=1),
             inactivity_minutes=_optional_int(
                 thresh_raw, "inactivity_minutes", thresh_ctx, min_value=1
             ),
@@ -579,9 +584,7 @@ def _parse_network_share(raw: dict[str, Any]) -> NetworkShareConfig:
         share_path=_require_str(conn_raw, "share_path", conn_ctx),
         username_env_var=_optional_str(conn_raw, "username_env_var"),
         password_env_var=_optional_str(conn_raw, "password_env_var"),
-        timeout_seconds=_require_int(
-            conn_raw, "timeout_seconds", conn_ctx, min_value=1
-        ),
+        timeout_seconds=_require_int(conn_raw, "timeout_seconds", conn_ctx, min_value=1),
     )
 
     if enabled and mode == "smb":
@@ -614,8 +617,7 @@ def _parse_network_share(raw: dict[str, Any]) -> NetworkShareConfig:
         f.lower() for f in _require_str_list(patt_raw, "ignored_root_files", patt_ctx)
     ]
     ignored_exts = [
-        e.lower()
-        for e in _require_str_list(patt_raw, "ignored_root_extensions", patt_ctx)
+        e.lower() for e in _require_str_list(patt_raw, "ignored_root_extensions", patt_ctx)
     ]
     patterns = NetworkSharePatterns(
         inbound_zip=inbound_zip,
@@ -677,9 +679,7 @@ def _parse_smtp(
     """Parse and validate SMTP transport configuration."""
     security = _require_str(raw, "security", context).lower()
     if security not in {"starttls", "ssl", "none"}:
-        raise ConfigError(
-            f"'{context}.security' must be 'starttls', 'ssl', or 'none'."
-        )
+        raise ConfigError(f"'{context}.security' must be 'starttls', 'ssl', or 'none'.")
 
     auth_mode = _require_str(raw, "auth_mode", context).lower()
     if auth_mode not in {"login", "none"}:
@@ -795,9 +795,7 @@ def _parse_reporting(
     email_ctx = f"{ctx}.send_email"
     schedule_mode = _require_str(email_raw, "schedule_mode", email_ctx).lower()
     if schedule_mode not in {"every_run", "daily_at"}:
-        raise ConfigError(
-            f"'{email_ctx}.schedule_mode' must be 'every_run' or 'daily_at'."
-        )
+        raise ConfigError(f"'{email_ctx}.schedule_mode' must be 'every_run' or 'daily_at'.")
 
     recipients = _require_str_list(email_raw, "recipients", email_ctx)
     for target in recipients:
@@ -863,9 +861,7 @@ def load_config(
     gen_raw = _require_dict(data, "general", "root")
     log_level = _require_str(gen_raw, "log_level", "general").upper()
     if log_level not in VALID_LOG_LEVELS:
-        raise ConfigError(
-            f"'general.log_level' must be one of {sorted(VALID_LOG_LEVELS)}."
-        )
+        raise ConfigError(f"'general.log_level' must be one of {sorted(VALID_LOG_LEVELS)}.")
 
     general = GeneralConfig(
         environment=_require_str(gen_raw, "environment", "general"),

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from src.main import main
@@ -188,13 +188,14 @@ class TestCLIEndToEnd(unittest.TestCase):
                 self.assertFalse((root / "data" / "state.json").exists())
                 self.assertFalse((root / "mailbox").exists())
 
-                # 2. Live run writes state, local reports, and dry-run alert email.
+                # 2. Live run writes state, date-wise local reports, and dry-run alert email.
                 live_exit = main(["--config", str(cfg_path)], base_dir=root)
                 self.assertEqual(live_exit, 1)
                 self.assertTrue((root / "data" / "state.json").exists())
                 self.assertTrue(list((root / "mailbox").glob("email_*.html")))
-                self.assertTrue(list((root / "reports").glob("monitor_report_*.json")))
-                self.assertTrue(list((root / "reports").glob("monitor_report_*.html")))
+                today_dir = root / "reports" / datetime.now().strftime("%Y-%m-%d")
+                self.assertTrue(list(today_dir.glob("monitor_report_*.json")))
+                self.assertTrue(list(today_dir.glob("monitor_report_*.html")))
 
             # Close logger file handles created during test so TemporaryDirectory cleans up.
             import logging

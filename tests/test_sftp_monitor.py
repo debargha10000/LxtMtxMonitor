@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from src.config import (
@@ -226,6 +226,46 @@ class TestSFTPMonitor(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].code, "SFTP_CONNECTION_ERROR")
         self.assertEqual(metrics[0].status, "ERROR")
+
+    def test_unrestricted_flow_extension_not_blocked_by_sibling_flow(self) -> None:
+        """Allow non-zip files for a flow with empty allowed_extensions."""
+        now = datetime(2026, 12, 17, 12, 0, 0)
+        zip_flow = _make_flow("LXT", r"^LrfDataFile_[A-Za-z0-9]+_\d{6}\.zip$")
+        any_flow = SFTPFlowConfig(
+            name="ANYEXT",
+            enabled=True,
+            connection=zip_flow.connection,
+            remote_directory=zip_flow.remote_directory,
+            file_rules=SFTPFileRules(
+                allowed_extensions=[],
+                filename_pattern=r"^report_\d+\.csv$",
+                ignore_patterns=[],
+            ),
+            thresholds=zip_flow.thresholds,
+        )
+        entries = [
+            FileRecord(
+                name="report_123.csv",
+                path="/exports/out/report_123.csv",
+                size=100,
+                modified_time=now - timedelta(minutes=2),
+                extension=".csv",
+            )
+        ]
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.list_entries.return_value = entries
+        factory = MagicMock(return_value=mock_client)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = StateStore(Path(tmp_dir) / "state.json")
+            issues, metrics = SFTPMonitor(
+                [zip_flow, any_flow], state_store=store, client_factory=factory
+            ).inspect(now=now)
+
+        self.assertFalse(any(i.code == "SFTP_DISALLOWED_FILE" for i in issues))
+        any_metric = next(m for m in metrics if m.flow == "ANYEXT")
+        self.assertEqual(any_metric.file_count, 1)
 
 
 if __name__ == "__main__":

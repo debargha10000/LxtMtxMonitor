@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from src.config import (
@@ -182,9 +182,7 @@ class TestNetworkShareMonitor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             store = StateStore(Path(tmp_dir) / "state.json")
             cfg = _make_share_config(r"\\missing\share")
-            issues, metrics = NetworkShareMonitor(
-                cfg, store, client_factory=factory
-            ).inspect()
+            issues, metrics = NetworkShareMonitor(cfg, store, client_factory=factory).inspect()
 
         self.assertEqual([i.code for i in issues], ["SHARE_CONNECTION_ERROR"])
         self.assertEqual(metrics[0].status, "ERROR")

@@ -1,10 +1,26 @@
-"""Persistent JSON state store for alert throttling and pipeline activity tracking."""
+"""Persistent JSON state store for alert throttling and pipeline activity tracking.
+
+Why does the monitor need a state file (``data/monitor_state.json``)?
+    Because each check runs independently (every 5 minutes via Task Scheduler or
+    ``--loop``). Without remembering what happened on earlier runs, the monitor
+    could not tell:
+
+    1. **Alert cooldowns & recoveries:** Was this alert already emailed 10 minutes
+       ago? Has an earlier alert now disappeared so we should send a recovery email?
+    2. **Prolonged inactivity:** If the downstream mover picks up files within 30
+       seconds, the SFTP folder is empty almost every time we check! By recording
+       ``last_activity_at`` whenever a *new* file signature appears, an empty
+       folder does not trigger false alarms—while an *unchanged stuck* file
+       signature does NOT fool the monitor into thinking new files arrived.
+    3. **Daily report emails:** When ``schedule_mode == "daily_at"``, did we
+       already email today's summary?
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +31,12 @@ class StateStore:
     """Persists active alerts, cooldown timestamps, and last-seen flow activity."""
 
     def __init__(self, state_file_path: Path, logger: logging.Logger | None = None) -> None:
-        """Load existing monitor state from disk or initialize an empty state."""
+        """Load existing monitor state from disk or initialize an empty state.
+
+        Args:
+            state_file_path: Path to the JSON state file (e.g., ``data/monitor_state.json``).
+            logger: Optional application logger for warning/error reporting.
+        """
         self.state_file_path = state_file_path
         self.logger = logger
         self.data: dict[str, Any] = self._empty_state()
@@ -23,7 +44,7 @@ class StateStore:
 
     @staticmethod
     def _empty_state() -> dict[str, Any]:
-        """Return the baseline schema for a fresh state file."""
+        """Return the baseline dictionary structure for a brand-new state file."""
         return {
             "last_run": None,
             "active_alerts": {},
@@ -59,7 +80,14 @@ class StateStore:
             self.data = self._empty_state()
 
     def save(self, now: datetime | None = None) -> None:
-        """Atomically persist the current state dictionary to disk."""
+        """Atomically persist the current state dictionary to disk.
+
+        Writes to a temporary ``.tmp`` file first and then renames it over the
+        target file so an interrupted run never leaves half-written JSON.
+
+        Args:
+            now: Timestamp recorded as ``last_run`` (defaults to ``datetime.now()``).
+        """
         timestamp = (now or datetime.now()).isoformat()
         self.data["last_run"] = timestamp
 
@@ -88,7 +116,19 @@ class StateStore:
             return None
 
     def ensure_activity_baseline(self, key: str, now: datetime) -> datetime:
-        """Ensure a tracking entry exists and return its first_monitored_at timestamp."""
+        """Ensure an activity entry exists and return its ``first_monitored_at`` timestamp.
+
+        On the very first run, ``last_activity_at`` is ``None`` until a real file
+        is seen, so ``first_monitored_at`` serves as the starting clock for
+        inactivity checks.
+
+        Args:
+            key: Activity bucket key (e.g., ``"sftp:lxt"`` or ``"share:zip"``).
+            now: Current cycle timestamp.
+
+        Returns:
+            When monitoring first began for ``key``.
+        """
         activity_map: dict[str, Any] = self.data.setdefault("activity", {})
         entry = activity_map.setdefault(key, {})
         first_seen = self._parse_iso(entry.get("first_monitored_at"))
@@ -106,8 +146,21 @@ class StateStore:
     ) -> datetime | None:
         """Update activity timestamps for a monitored flow or stage.
 
-        New files advance `last_activity_at` even when movers empty the directory
-        quickly, while unchanged stuck files do not artificially refresh activity.
+        Each observed file is represented by a signature string such as
+        ``"LrfDataFile_BFS19_010826.zip|1700000000|4096"`` (name, mtime, size).
+        If at least one signature was not present on the previous run, we know
+        new file activity happened and advance ``last_activity_at``. If the exact
+        same signatures are sitting there again, the files are unchanged/stuck so
+        ``last_activity_at`` is NOT refreshed.
+
+        Args:
+            key: Activity bucket key (e.g., ``"sftp:lxt"``).
+            now: Current cycle timestamp.
+            observed_signatures: Sorted list of ``name|mtime|size`` strings currently present.
+            latest_file_mtime: Newest modified timestamp among the observed files.
+
+        Returns:
+            The latest recorded ``last_activity_at`` timestamp, or ``None``.
         """
         self.ensure_activity_baseline(key, now)
         entry: dict[str, Any] = self.data["activity"][key]
@@ -117,7 +170,7 @@ class StateStore:
 
         has_new_files = any(sig not in prev_signatures for sig in current_signatures)
         if has_new_files:
-            # Prefer the newest observed file mtime (capped at now) when available.
+            # Prefer the newest observed file mtime (capped at now in case of clock skew).
             candidate = latest_file_mtime if latest_file_mtime is not None else now
             if candidate > now:
                 candidate = now
@@ -131,7 +184,19 @@ class StateStore:
     def bump_activity_timestamp(
         self, key: str, timestamp: datetime, now: datetime
     ) -> datetime:
-        """Advance last_activity_at directly from an observed event timestamp."""
+        """Advance ``last_activity_at`` directly from an observed file timestamp.
+
+        Used on the network share when files have already moved past the root
+        folder into ``YYMMDD/`` or ``YYMMDD/read/`` between polling cycles.
+
+        Args:
+            key: Activity bucket key (e.g., ``"share:zip"``).
+            timestamp: Observed file modification timestamp.
+            now: Current cycle timestamp used to cap clock skew.
+
+        Returns:
+            Updated ``last_activity_at`` timestamp.
+        """
         self.ensure_activity_baseline(key, now)
         entry: dict[str, Any] = self.data["activity"][key]
         last_activity = self._parse_iso(entry.get("last_activity_at"))
@@ -144,7 +209,7 @@ class StateStore:
     def get_activity_timestamps(
         self, key: str, now: datetime
     ) -> tuple[datetime | None, datetime]:
-        """Return `(last_activity_at, first_monitored_at)` for an activity key."""
+        """Return ``(last_activity_at, first_monitored_at)`` for an activity key."""
         first_seen = self.ensure_activity_baseline(key, now)
         entry: dict[str, Any] = self.data["activity"][key]
         last_activity = self._parse_iso(entry.get("last_activity_at"))
@@ -156,12 +221,12 @@ class StateStore:
         return alerts
 
     def get_last_report_email_date(self) -> str | None:
-        """Return the YYYY-MM-DD date string of the last emailed daily report."""
+        """Return the ``YYYY-MM-DD`` date string of the last emailed daily report."""
         reporting = self.data.setdefault("reporting", {})
         val = reporting.get("last_email_date")
         return str(val) if val else None
 
     def set_last_report_email_date(self, date_str: str) -> None:
-        """Record the YYYY-MM-DD date string when a daily report email is sent."""
+        """Record the ``YYYY-MM-DD`` date string when a daily report email is sent."""
         reporting = self.data.setdefault("reporting", {})
         reporting["last_email_date"] = date_str

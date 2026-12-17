@@ -1,12 +1,21 @@
-"""SMTP email client with configurable TLS, authentication, and dry-run mailbox drop."""
+"""SMTP email client with configurable TLS, authentication, and dry-run mailbox drop.
+
+Beginner's guide:
+    This module sends multipart emails (both plain-text and HTML versions in one
+    message) using Python's built-in ``smtplib`` library.
+
+    When ``dry_run_mailbox_dir`` is set in config, instead of connecting to a real
+    mail server, it saves each email as an ``email_<timestamp>.html`` file in that
+    folder so you can preview alerts safely in a browser during testing.
+"""
 
 from __future__ import annotations
 
+import smtplib
+import ssl
 from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
-import smtplib
-import ssl
 
 from src.config import SmtpConfig
 
@@ -23,16 +32,31 @@ class EmailClient:
         config: SmtpConfig,
         dry_run_mailbox_dir: Path | None = None,
     ) -> None:
-        """Initialize the email client with SMTP settings and optional drop folder."""
+        """Initialize the email client with SMTP settings and optional drop folder.
+
+        Args:
+            config: Validated SMTP host, port, security, and credential settings.
+            dry_run_mailbox_dir: Optional local folder to save HTML emails instead
+                of sending over SMTP.
+        """
         self.config = config
         self.dry_run_mailbox_dir = dry_run_mailbox_dir
 
     def _open_smtp_server(self) -> smtplib.SMTP:
-        """Connect, negotiate TLS if configured, and authenticate to the SMTP server."""
+        """Connect, negotiate TLS encryption if configured, and authenticate.
+
+        Returns:
+            An open, authenticated ``smtplib.SMTP`` or ``smtplib.SMTP_SSL`` client.
+
+        Raises:
+            EmailClientError: If credentials are missing or connection/TLS/login fails.
+        """
         tls_context = ssl.create_default_context()
         server: smtplib.SMTP | None = None
 
         try:
+            # "ssl" wraps the socket in TLS immediately (typically port 465).
+            # "starttls" connects in plain text first and upgrades (typically port 587).
             if self.config.security == "ssl":
                 server = smtplib.SMTP_SSL(
                     self.config.host,
@@ -85,7 +109,11 @@ class EmailClient:
                 pass
 
     def test_connection(self) -> None:
-        """Verify SMTP connectivity, TLS negotiation, and login without sending mail."""
+        """Verify SMTP connectivity, TLS negotiation, and login without sending mail.
+
+        Raises:
+            EmailClientError: If the server rejects the connection, login, or NOOP ping.
+        """
         server = self._open_smtp_server()
         try:
             code, _ = server.noop()
@@ -105,7 +133,18 @@ class EmailClient:
     ) -> Path | None:
         """Send an email to recipients, or write an HTML file if dry-run drop is enabled.
 
-        Returns the saved file path when written to `dry_run_mailbox_dir`, else `None`.
+        Args:
+            recipients: List of destination email addresses.
+            subject: Email subject line.
+            html_body: Primary HTML email content.
+            text_body: Optional plain-text fallback for non-HTML clients.
+
+        Returns:
+            Path to the saved ``.html`` file when ``dry_run_mailbox_dir`` is used,
+            or ``None`` when delivered via SMTP.
+
+        Raises:
+            EmailClientError: If recipients/sender are missing or SMTP delivery fails.
         """
         clean_recipients = [addr.strip() for addr in recipients if addr.strip()]
         if not clean_recipients and self.dry_run_mailbox_dir is None:
@@ -121,6 +160,7 @@ class EmailClient:
                 f"'{self.config.from_address_env_var}'."
             )
 
+        # Build a standard MIME multipart/alternative message (text + HTML).
         msg = EmailMessage()
         msg["From"] = from_address
         msg["To"] = ", ".join(clean_recipients)
